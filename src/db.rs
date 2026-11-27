@@ -2567,5 +2567,9 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
         AppError::DatabaseError(format!("Failed to create push_subscriptions index: {}", e))
     })?;
 
+    crate::services::post_check_service::migrate_post_checks(pool)
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to migrate post checks: {e}")))?;
+
     Ok(())
 }

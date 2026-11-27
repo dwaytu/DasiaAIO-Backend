@@ -553,7 +553,7 @@ fn point_in_polygon(latitude: f64, longitude: f64, vertices: &[GeofenceVertex]) 
         let intersect = ((vertex.longitude > longitude) != (prev.longitude > longitude))
             && (latitude
                 < (prev.latitude - vertex.latitude) * (longitude - vertex.longitude)
-                    / ((prev.longitude - vertex.longitude).abs().max(f64::EPSILON))
+                    / (prev.longitude - vertex.longitude)
                     + vertex.latitude);
 
         if intersect {
@@ -647,8 +647,10 @@ struct GeofenceEvaluationZone {
 
 #[derive(sqlx::FromRow)]
 struct RecentTrackPoint {
+    id: String,
     latitude: f64,
     longitude: f64,
+    recorded_at: DateTime<Utc>,
 }
 
 struct GeofenceEvaluationResult {
@@ -733,6 +735,7 @@ async fn evaluate_geofence_transitions(
     entity_type: &str,
     entity_id: &str,
     label: Option<&str>,
+    precise_heartbeat_id: Option<&str>,
 ) -> AppResult<GeofenceEvaluationResult> {
     if !is_guard_entity(entity_type) {
         return Ok(GeofenceEvaluationResult {
@@ -742,7 +745,7 @@ async fn evaluate_geofence_transitions(
     }
 
     let recent_points = sqlx::query_as::<_, RecentTrackPoint>(
-        r#"SELECT latitude, longitude
+        r#"SELECT id, latitude, longitude, recorded_at
            FROM tracking_points
            WHERE entity_type = $1
              AND entity_id = $2
@@ -807,6 +810,8 @@ async fn evaluate_geofence_transitions(
 
     let mut transitions = Vec::new();
     let mut automatic_check_ins = Vec::new();
+    let mut observed_site_ids = Vec::new();
+    let record_post_observation = precise_heartbeat_id == Some(current.id.as_str());
     let guard_label = label.unwrap_or(entity_id);
 
     for zone in zones {
@@ -852,6 +857,9 @@ async fn evaluate_geofence_transitions(
         };
 
         if current_inside && zone.geofence_id.is_some() {
+            if record_post_observation {
+                observed_site_ids.push(zone.site_id.clone());
+            }
             automatic_check_ins.extend(
                 auto_check_in_for_site(db, entity_id, &zone.site_id, &zone.site_name).await?,
             );
@@ -963,6 +971,26 @@ async fn evaluate_geofence_transitions(
             "distanceKm": current_distance,
             "message": message,
         }));
+    }
+
+    if !observed_site_ids.is_empty() {
+        if let Err(error) = sqlx::query(
+            r#"INSERT INTO post_check_site_observations (shift_id, guard_id, site_id, recorded_at)
+               SELECT shift_id, guard_id, site_id, $3 FROM post_check_assignments
+               WHERE guard_id = $1 AND site_id = ANY($2::text[])
+                 AND start_time <= $3 AND end_time > $3
+               ON CONFLICT (shift_id, guard_id, site_id) DO UPDATE
+               SET recorded_at = EXCLUDED.recorded_at
+               WHERE post_check_site_observations.recorded_at < EXCLUDED.recorded_at"#,
+        )
+        .bind(entity_id)
+        .bind(&observed_site_ids)
+        .bind(current.recorded_at)
+        .execute(db)
+        .await
+        {
+            tracing::warn!(%error, "Could not update phone last seen at pilot post");
+        }
     }
 
     Ok(GeofenceEvaluationResult {
@@ -2909,8 +2937,18 @@ pub async fn guard_heartbeat(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to record location heartbeat: {}", e)))?;
 
-    let geofence_evaluation =
-        evaluate_geofence_transitions(db.as_ref(), entity_type, &claims.sub, guard_label).await?;
+    let precise_heartbeat_id = (sample_accuracy.is_finite()
+        && sample_accuracy > 0.0
+        && sample_accuracy <= required_accuracy
+        && !matches!(
+            heartbeat_status.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+            "approximate" | "network" | "presentation_checkpoint"
+        ))
+    .then_some(tracking_id.as_str());
+    let geofence_evaluation = evaluate_geofence_transitions(
+        db.as_ref(), entity_type, &claims.sub, guard_label, precise_heartbeat_id,
+    )
+    .await?;
 
     publish_tracking_event("guard_heartbeat");
     if !geofence_evaluation.transitions.is_empty() {
@@ -3024,6 +3062,7 @@ pub async fn create_tracking_point(
         &entity_type,
         entity_id,
         payload.label.as_deref(),
+        None,
     )
     .await?;
 
@@ -3103,11 +3142,22 @@ mod tests {
     use super::{
         classify_guard_presence_at, derive_schedule_status, derive_tracking_source,
         enforce_person_tracking_producer_scope, enforce_vehicle_tracking_producer_scope,
-        reject_query_string_ws_token, TrackingWsAuthQuery,
+        point_in_polygon, reject_query_string_ws_token, GeofenceVertex, TrackingWsAuthQuery,
     };
     use chrono::{Duration, Utc};
 
     use crate::error::AppError;
+
+    #[test]
+    fn sloped_geofence_edges_work_in_either_winding_order() {
+        let mut vertices = [(0.0, 0.0), (2.0, 1.0), (0.0, 2.0)]
+            .map(|(latitude, longitude)| GeofenceVertex { latitude, longitude });
+        for _ in 0..2 {
+            assert!(point_in_polygon(0.8, 0.6, &vertices));
+            assert!(!point_in_polygon(1.6, 0.6, &vertices));
+            vertices.reverse();
+        }
+    }
 
     #[test]
     fn classify_guard_presence_distinguishes_active_stale_and_offline() {

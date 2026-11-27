@@ -23,6 +23,7 @@ pub mod missions;
 pub mod notifications;
 pub mod operational_requests;
 pub mod permits;
+pub mod post_checks;
 pub mod shift_swap;
 pub mod support_tickets;
 pub mod system;

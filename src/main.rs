@@ -2041,6 +2041,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/health", get(handlers::health::health_check))
         .route("/api/health/system", get(handlers::health::system_health))
         .route("/api/system/version", get(handlers::system::system_version))
+        .merge(handlers::post_checks::router())
         .layer(axum_middleware::from_fn_with_state(
             api_rate_limiter.clone(),
             middleware::rate_limit::api_rate_limit,
@@ -2076,6 +2077,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shift_alert_pool = db.clone();
     tokio::spawn(async move {
         services::shift_alert_service::run_shift_alert_loop(shift_alert_pool).await;
+    });
+
+    let post_check_pool = db.clone();
+    tokio::spawn(async move {
+        services::post_check_service::run_post_check_loop(post_check_pool).await;
     });
 
     // Deliver persisted notifications through configured external channels.

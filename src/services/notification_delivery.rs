@@ -149,6 +149,11 @@ async fn process_pending_notifications(
              AND (n.email_sent_at IS NULL OR n.push_sent_at IS NULL)
              AND (n.delivery_last_attempt_at IS NULL
                   OR n.delivery_last_attempt_at < CURRENT_TIMESTAMP - $2::INTERVAL)
+             AND (n.type IS DISTINCT FROM 'post_check_prompt' OR EXISTS (
+                 SELECT 1 FROM post_checks pc WHERE pc.id = n.id
+                   AND pc.cancelled_at IS NULL AND pc.responded_at IS NULL
+                   AND pc.missed_at IS NULL AND pc.due_at > CURRENT_TIMESTAMP
+             ))
            ORDER BY n.created_at ASC
            LIMIT $3"#,
     )
