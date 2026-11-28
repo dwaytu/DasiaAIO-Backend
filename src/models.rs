@@ -372,6 +372,7 @@ pub struct CheckInRequest {
 #[serde(rename_all = "camelCase")]
 pub struct CheckOutRequest {
     pub attendance_id: String,
+    pub checkout_intent: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

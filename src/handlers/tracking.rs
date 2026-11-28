@@ -45,7 +45,7 @@ fn parse_env_i64(key: &str) -> Option<i64> {
     std::env::var(key).ok().and_then(|v| v.parse::<i64>().ok())
 }
 
-fn required_accuracy_meters() -> f64 {
+pub(crate) fn required_accuracy_meters() -> f64 {
     if let Some(value) = parse_env_f64("TRACKING_REQUIRED_ACCURACY_METERS") {
         return value;
     }
@@ -530,7 +530,7 @@ fn derive_movement_status(
     }
 }
 
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+pub(crate) fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let earth_radius_km = 6371.0_f64;
     let d_lat = (lat2 - lat1).to_radians();
     let d_lon = (lon2 - lon1).to_radians();
@@ -540,7 +540,7 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     earth_radius_km * c
 }
 
-fn point_in_polygon(latitude: f64, longitude: f64, vertices: &[GeofenceVertex]) -> bool {
+pub(crate) fn point_in_polygon(latitude: f64, longitude: f64, vertices: &[GeofenceVertex]) -> bool {
     if vertices.len() < 3 {
         return false;
     }
@@ -566,7 +566,7 @@ fn point_in_polygon(latitude: f64, longitude: f64, vertices: &[GeofenceVertex]) 
     inside
 }
 
-fn parse_polygon_points(value: Option<serde_json::Value>) -> Option<Vec<GeofenceVertex>> {
+pub(crate) fn parse_polygon_points(value: Option<serde_json::Value>) -> Option<Vec<GeofenceVertex>> {
     value.and_then(|raw| serde_json::from_value::<Vec<GeofenceVertex>>(raw).ok())
 }
 
@@ -693,8 +693,14 @@ async fn auto_check_in_for_site(
             AppError::DatabaseError(format!("Failed to parse geofenced shift: {}", e))
         })?;
 
-        let result =
-            guard_replacement::record_check_in(db, guard_id, &shift_id, "geofence").await?;
+        let result = match guard_replacement::record_check_in(db, guard_id, &shift_id, "geofence").await {
+            Ok(result) => result,
+            Err(AppError::Conflict(_) | AppError::Forbidden(_) | AppError::BadRequest(_) | AppError::NotFound(_)) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "Automatic check-in evaluation failed");
+                continue;
+            }
+        };
         if result.already_recorded {
             continue;
         }
@@ -856,10 +862,8 @@ async fn evaluate_geofence_transitions(
             )
         };
 
-        if current_inside && zone.geofence_id.is_some() {
-            if record_post_observation {
-                observed_site_ids.push(zone.site_id.clone());
-            }
+        if current_inside && zone.geofence_id.is_some() && record_post_observation {
+            observed_site_ids.push(zone.site_id.clone());
             automatic_check_ins.extend(
                 auto_check_in_for_site(db, entity_id, &zone.site_id, &zone.site_name).await?,
             );
@@ -2892,7 +2896,10 @@ pub async fn guard_heartbeat(
     let required_accuracy = required_accuracy_meters();
     let is_ip_based_approximate = payload.accuracy_meters.is_some() && sample_accuracy > 5000.0;
 
-    if !is_ip_based_approximate && sample_accuracy > required_accuracy {
+    if !sample_accuracy.is_finite()
+        || sample_accuracy <= 0.0
+        || (!is_ip_based_approximate && sample_accuracy > required_accuracy)
+    {
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
@@ -2916,10 +2923,12 @@ pub async fn guard_heartbeat(
         payload.status.as_deref().or(Some("active"))
     };
 
-    sqlx::query(
+    let recorded_at: DateTime<Utc> = sqlx::query_scalar(
         r#"INSERT INTO tracking_points (
-            id, entity_type, entity_id, user_id, label, status, latitude, longitude, heading, speed_kph, accuracy_meters, created_by
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
+            id, entity_type, entity_id, user_id, label, status, latitude, longitude, heading, speed_kph,
+            accuracy_meters, created_by, received_via_heartbeat
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true)
+           RETURNING recorded_at"#,
     )
     .bind(&tracking_id)
     .bind(entity_type)
@@ -2933,7 +2942,7 @@ pub async fn guard_heartbeat(
     .bind(payload.speed_kph)
     .bind(payload.accuracy_meters)
     .bind(&claims.sub)
-    .execute(db.as_ref())
+    .fetch_one(db.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to record location heartbeat: {}", e)))?;
 
@@ -2945,15 +2954,27 @@ pub async fn guard_heartbeat(
             "approximate" | "network" | "presentation_checkpoint"
         ))
     .then_some(tracking_id.as_str());
-    let geofence_evaluation = evaluate_geofence_transitions(
-        db.as_ref(), entity_type, &claims.sub, guard_label, precise_heartbeat_id,
-    )
-    .await?;
-
     publish_tracking_event("guard_heartbeat");
-    if !geofence_evaluation.transitions.is_empty() {
-        publish_tracking_event("geofence_transition");
-    }
+    // The position is already committed. Attendance and notifications must not hide it
+    // from the map or turn a successful location update into a client delivery failure.
+    let evaluation = if precise_heartbeat_id.is_some() && is_guard_entity(entity_type) {
+        match evaluate_geofence_transitions(
+            db.as_ref(), entity_type, &claims.sub, guard_label, precise_heartbeat_id,
+        ).await {
+            Ok(result) => {
+                if !result.transitions.is_empty() {
+                    publish_tracking_event("geofence_transition");
+                }
+                Some(result)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Location recorded but geofence evaluation failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     Ok((
         StatusCode::CREATED,
@@ -2962,8 +2983,9 @@ pub async fn guard_heartbeat(
             "accepted": true,
             "approximate": is_ip_based_approximate,
             "trackingId": tracking_id,
-            "geofenceEvents": geofence_evaluation.transitions,
-            "automaticCheckIns": geofence_evaluation.automatic_check_ins,
+            "recordedAt": recorded_at,
+            "geofenceEvents": evaluation.as_ref().map(|result| result.transitions.as_slice()).unwrap_or_default(),
+            "automaticCheckIns": evaluation.as_ref().map(|result| result.automatic_check_ins.as_slice()).unwrap_or_default(),
         })),
     ))
 }

@@ -2570,6 +2570,8 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     crate::services::post_check_service::migrate_post_checks(pool)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to migrate post checks: {e}")))?;
+    crate::services::shift_relief::migrate(pool).await?;
+    crate::services::attendance_policy::migrate(pool).await?;
 
     Ok(())
 }

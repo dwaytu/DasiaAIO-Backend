@@ -777,6 +777,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
         ) // Alias
         .route(
+            "/api/guard-replacement/attendance/check-out-intent",
+            post(handlers::guard_replacement::create_checkout_intent).route_layer(
+                axum_middleware::from_fn(middleware::authz::require_authenticated),
+            ),
+        )
+        .route(
             "/api/guard-replacement/check-out",
             post(handlers::guard_replacement::check_out)
                 .route_layer(axum_middleware::from_fn(
@@ -2042,6 +2048,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/health/system", get(handlers::health::system_health))
         .route("/api/system/version", get(handlers::system::system_version))
         .merge(handlers::post_checks::router())
+        .merge(handlers::shift_relief::router())
         .layer(axum_middleware::from_fn_with_state(
             api_rate_limiter.clone(),
             middleware::rate_limit::api_rate_limit,
