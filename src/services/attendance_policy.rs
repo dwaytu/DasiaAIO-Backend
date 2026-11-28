@@ -11,6 +11,9 @@ use crate::{
 const LOCATION_MAX_AGE_SECONDS: i64 = 90;
 
 pub(crate) async fn migrate(pool: &PgPool) -> AppResult<()> {
+    let mut tx = pool.begin().await.map_err(database_error)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('sentinel:attendance-policy:migration', 603919))")
+        .execute(&mut *tx).await.map_err(database_error)?;
     sqlx::raw_sql(
         r#"
         ALTER TABLE tracking_points
@@ -22,36 +25,16 @@ pub(crate) async fn migrate(pool: &PgPool) -> AppResult<()> {
             ADD COLUMN IF NOT EXISTS checkout_intent_id VARCHAR(36),
             ADD COLUMN IF NOT EXISTS checkout_intent_expires_at TIMESTAMPTZ;
 
-        CREATE OR REPLACE VIEW shift_attendance_states AS
-        SELECT s.id AS shift_id,
-               a.checked_in,
-               CASE
-                   WHEN s.status IN ('cancelled', 'canceled', 'authorized_early_release', 'emergency_departure')
-                       THEN s.status
-                   WHEN a.emergency_departure THEN 'emergency_departure'
-                   WHEN a.authorized_early_release THEN 'authorized_early_release'
-                   WHEN a.checkout_at >= s.end_time THEN 'completed'
-                   WHEN a.checkout_at IS NOT NULL OR a.checkout_status_recorded THEN 'early_checkout_review'
-                   WHEN s.status NOT IN ('scheduled', 'in_progress', 'active') THEN s.status
-                   WHEN a.checked_in THEN 'in_progress'
-                   ELSE s.status
-               END AS status
-        FROM shifts s
-        CROSS JOIN LATERAL (
-            SELECT COUNT(a.check_in_time) > 0 AS checked_in,
-                   MAX(a.check_out_time) AS checkout_at,
-                   COALESCE(BOOL_OR(a.status = 'checked_out'), false) AS checkout_status_recorded,
-                   COALESCE(BOOL_OR(a.status = 'authorized_early_release'), false) AS authorized_early_release,
-                   COALESCE(BOOL_OR(a.status = 'emergency_departure'), false) AS emergency_departure
-            FROM attendance a
-            WHERE a.shift_id = s.id AND a.guard_id = s.guard_id
-        ) a;
         "#,
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(database_error)?;
-    Ok(())
+    sqlx::raw_sql(include_str!("attendance_review.sql"))
+        .execute(&mut *tx).await.map_err(database_error)?;
+    sqlx::raw_sql(include_str!("attendance_reporting.sql"))
+        .execute(&mut *tx).await.map_err(database_error)?;
+    tx.commit().await.map_err(database_error)
 }
 
 pub(crate) fn database_error(error: sqlx::Error) -> AppError {

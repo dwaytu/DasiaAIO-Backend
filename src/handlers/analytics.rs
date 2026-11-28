@@ -31,6 +31,10 @@ pub struct AttendanceAnalytics {
     pub period_days: i64,
     pub total_scheduled_shifts: i64,
     pub attended_shifts: i64,
+    pub completed_shifts: i64,
+    pub partial_shifts: i64,
+    pub authorized_early_releases: i64,
+    pub unresolved_shifts: i64,
     pub on_time_check_ins: i64,
     pub late_check_ins: i64,
     pub no_shows: i64,
@@ -42,6 +46,11 @@ pub struct AttendanceTrendPoint {
     pub date: Option<NaiveDate>,
     pub scheduled_shifts: i64,
     pub attended_shifts: i64,
+    pub completed_shifts: i64,
+    pub partial_shifts: i64,
+    pub authorized_early_releases: i64,
+    pub unresolved_shifts: i64,
+    pub on_time_check_ins: i64,
     pub late_check_ins: i64,
     pub no_shows: i64,
 }
@@ -117,6 +126,9 @@ pub struct GuardPerformanceSummary {
     pub average_attendance_rate: f64,
     pub total_late_check_ins: i64,
     pub total_completed_shifts: i64,
+    pub total_partial_shifts: i64,
+    pub total_authorized_early_releases: i64,
+    pub total_unresolved_shifts: i64,
     pub total_no_shows: i64,
     pub total_incident_reports: i64,
     pub average_client_rating: f64,
@@ -134,6 +146,9 @@ pub struct GuardPerformanceReportRow {
     pub attendance_rate: f64,
     pub late_check_ins: i64,
     pub completed_shifts: i64,
+    pub partial_shifts: i64,
+    pub authorized_early_releases: i64,
+    pub unresolved_shifts: i64,
     pub no_shows: i64,
     pub incident_reports_submitted: i64,
     pub average_client_rating: f64,
@@ -220,11 +235,11 @@ fn build_guard_performance_summary(
     guards: &[GuardPerformanceReportRow],
 ) -> GuardPerformanceSummary {
     let total_guards = guards.len() as i64;
-    let total_shifts: i64 = guards.iter().map(|guard| guard.total_shifts).sum();
     let attended_shifts: i64 = guards.iter().map(|guard| guard.attended_shifts).sum();
     let total_late_check_ins: i64 = guards.iter().map(|guard| guard.late_check_ins).sum();
     let total_completed_shifts: i64 = guards.iter().map(|guard| guard.completed_shifts).sum();
     let total_no_shows: i64 = guards.iter().map(|guard| guard.no_shows).sum();
+    let assessed_shifts = attended_shifts + total_no_shows;
     let total_incident_reports: i64 = guards
         .iter()
         .map(|guard| guard.incident_reports_submitted)
@@ -233,8 +248,8 @@ fn build_guard_performance_summary(
         guards.iter().map(|guard| guard.replacement_frequency).sum();
     let total_evaluations: i64 = guards.iter().map(|guard| guard.evaluation_count).sum();
 
-    let average_attendance_rate = if total_shifts > 0 {
-        (attended_shifts as f64 / total_shifts as f64) * 100.0
+    let average_attendance_rate = if assessed_shifts > 0 {
+        (attended_shifts as f64 / assessed_shifts as f64) * 100.0
     } else {
         0.0
     };
@@ -259,6 +274,9 @@ fn build_guard_performance_summary(
         average_attendance_rate: round_metric(average_attendance_rate),
         total_late_check_ins,
         total_completed_shifts,
+        total_partial_shifts: guards.iter().map(|guard| guard.partial_shifts).sum(),
+        total_authorized_early_releases: guards.iter().map(|guard| guard.authorized_early_releases).sum(),
+        total_unresolved_shifts: guards.iter().map(|guard| guard.unresolved_shifts).sum(),
         total_no_shows,
         total_incident_reports,
         average_client_rating: round_metric(average_client_rating),
@@ -370,81 +388,45 @@ pub async fn get_analytics(
     .map_err(|e| AppError::DatabaseError(format!("Failed to calculate guards per mission: {}", e)))?
     .unwrap_or(0.0);
 
-    let attendance_row = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
-        "WITH bounds AS (
-            SELECT
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date - (($1::BIGINT - 1) * INTERVAL '1 day')) AT TIME ZONE 'Asia/Manila') AS starts_at,
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila') AS ends_at
-        ), scoped_shifts AS (
-            SELECT id, start_time, end_time
-            FROM shifts
-            CROSS JOIN bounds
-            WHERE start_time >= bounds.starts_at
-              AND start_time < bounds.ends_at
-        )
-        SELECT
-            COUNT(*)::BIGINT,
-            COUNT(*) FILTER (WHERE EXISTS (
-                SELECT 1 FROM attendance a
-                WHERE a.shift_id = s.id AND a.check_in_time IS NOT NULL
-            ))::BIGINT,
-            COUNT(*) FILTER (WHERE EXISTS (
-                SELECT 1 FROM punctuality_records p
-                WHERE p.shift_id = s.id AND p.is_on_time = TRUE
-            ))::BIGINT,
-            COUNT(*) FILTER (WHERE EXISTS (
-                SELECT 1 FROM punctuality_records p
-                WHERE p.shift_id = s.id AND p.status = 'late'
-            ))::BIGINT,
-            COUNT(*) FILTER (WHERE s.end_time < CURRENT_TIMESTAMP AND NOT EXISTS (
-                SELECT 1 FROM attendance a
-                WHERE a.shift_id = s.id AND a.check_in_time IS NOT NULL
-            ))::BIGINT
-        FROM scoped_shifts s",
-    )
-    .bind(period_days)
-    .fetch_one(db.as_ref())
-    .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to fetch attendance analytics: {}", e)))?;
-
-    let attendance_rate = if attendance_row.0 > 0 {
-        (attendance_row.1 as f64 / attendance_row.0 as f64) * 100.0
-    } else {
-        0.0
-    };
-
     let attendance_trend = sqlx::query_as::<_, AttendanceTrendPoint>(
-        "WITH bounds AS (
+        r#"WITH bounds AS (
             SELECT
                 ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date - (($1::BIGINT - 1) * INTERVAL '1 day')) AT TIME ZONE 'Asia/Manila') AS starts_at,
                 ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila') AS ends_at
         )
         SELECT
-            DATE(timezone('Asia/Manila', s.start_time)) AS date,
-            COUNT(*)::BIGINT AS scheduled_shifts,
-            COUNT(*) FILTER (WHERE EXISTS (
-                SELECT 1 FROM attendance a
-                WHERE a.shift_id = s.id AND a.check_in_time IS NOT NULL
-            ))::BIGINT AS attended_shifts,
-            COUNT(*) FILTER (WHERE EXISTS (
-                SELECT 1 FROM punctuality_records p
-                WHERE p.shift_id = s.id AND p.status = 'late'
-            ))::BIGINT AS late_check_ins,
-            COUNT(*) FILTER (WHERE s.end_time < CURRENT_TIMESTAMP AND NOT EXISTS (
-                SELECT 1 FROM attendance a
-                WHERE a.shift_id = s.id AND a.check_in_time IS NOT NULL
-            ))::BIGINT AS no_shows
-        FROM shifts s
+            DATE(timezone('Asia/Manila', report.start_time)) AS date,
+            COUNT(*) AS scheduled_shifts,
+            COUNT(*) FILTER (WHERE report.attended) AS attended_shifts,
+            COUNT(*) FILTER (WHERE report.status = 'completed') AS completed_shifts,
+            COUNT(*) FILTER (WHERE report.status = 'partial_shift_worked') AS partial_shifts,
+            COUNT(*) FILTER (WHERE report.status = 'authorized_early_release') AS authorized_early_releases,
+            COUNT(*) FILTER (WHERE report.unresolved) AS unresolved_shifts,
+            COUNT(*) FILTER (WHERE report.punctuality_status = 'on_time') AS on_time_check_ins,
+            COUNT(*) FILTER (WHERE report.punctuality_status = 'late') AS late_check_ins,
+            COUNT(*) FILTER (WHERE report.absent) AS no_shows
+        FROM shift_attendance_reporting report
         CROSS JOIN bounds
-        WHERE s.start_time >= bounds.starts_at
-          AND s.start_time < bounds.ends_at
-        GROUP BY DATE(timezone('Asia/Manila', s.start_time))
-        ORDER BY DATE(timezone('Asia/Manila', s.start_time)) ASC",
+        WHERE report.current_assignment
+          AND report.status NOT IN ('cancelled', 'canceled')
+          AND report.start_time >= bounds.starts_at
+          AND report.start_time < bounds.ends_at
+        GROUP BY date
+        ORDER BY date ASC"#,
     )
     .bind(period_days)
     .fetch_all(db.as_ref())
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to fetch attendance trend: {}", e)))?;
+    .map_err(|e| AppError::DatabaseError(format!("Failed to fetch attendance trend: {e}")))?;
+
+    let attended_shifts: i64 = attendance_trend.iter().map(|day| day.attended_shifts).sum();
+    let no_shows: i64 = attendance_trend.iter().map(|day| day.no_shows).sum();
+    let assessed_shifts = attended_shifts + no_shows;
+    let attendance_rate = if assessed_shifts > 0 {
+        attended_shifts as f64 / assessed_shifts as f64 * 100.0
+    } else {
+        0.0
+    };
 
     let evaluation_report =
         crate::services::analytics_service::fetch_evaluation_analytics(db.as_ref(), period_days)
@@ -491,11 +473,15 @@ pub async fn get_analytics(
         },
         attendance_analytics: AttendanceAnalytics {
             period_days,
-            total_scheduled_shifts: attendance_row.0,
-            attended_shifts: attendance_row.1,
-            on_time_check_ins: attendance_row.2,
-            late_check_ins: attendance_row.3,
-            no_shows: attendance_row.4,
+            total_scheduled_shifts: attendance_trend.iter().map(|day| day.scheduled_shifts).sum(),
+            attended_shifts,
+            completed_shifts: attendance_trend.iter().map(|day| day.completed_shifts).sum(),
+            partial_shifts: attendance_trend.iter().map(|day| day.partial_shifts).sum(),
+            authorized_early_releases: attendance_trend.iter().map(|day| day.authorized_early_releases).sum(),
+            unresolved_shifts: attendance_trend.iter().map(|day| day.unresolved_shifts).sum(),
+            on_time_check_ins: attendance_trend.iter().map(|day| day.on_time_check_ins).sum(),
+            late_check_ins: attendance_trend.iter().map(|day| day.late_check_ins).sum(),
+            no_shows,
             attendance_rate: round_metric(attendance_rate),
         },
         attendance_trend,
@@ -547,57 +533,26 @@ pub async fn get_guard_performance_report(
               AND COALESCE(status, 'active') = 'active'
               AND verified = true
               AND COALESCE(approval_status, 'approved') = 'approved'
-        ), attendance_by_shift AS (
-            SELECT
-                shift_id,
-                guard_id,
-                BOOL_OR(check_in_time IS NOT NULL) AS checked_in,
-                BOOL_OR(check_out_time IS NOT NULL OR status IN ('checked_out', 'completed')) AS checked_out
-            FROM attendance
-            GROUP BY shift_id, guard_id
-        ), punctuality_by_shift AS (
-            SELECT shift_id, guard_id,
-                MIN(scheduled_start_time) AS scheduled_start_time,
-                BOOL_OR(status IN ('early', 'on_time') OR
-                    (status = 'present' AND is_on_time AND actual_check_in_time IS NOT NULL)) AS on_time,
-                BOOL_OR(status = 'late') AS late,
-                BOOL_OR(status IN ('absent', 'no_show')) AS absent
-            FROM punctuality_records
-            GROUP BY shift_id, guard_id
-        ), report_shifts AS (
-            SELECT s.id, s.guard_id, s.start_time, s.status
-            FROM shifts s
-            WHERE s.status NOT IN ('cancelled', 'canceled')
-            UNION ALL
-            SELECT s.id, p.guard_id, p.scheduled_start_time, 'absent'
-            FROM punctuality_by_shift p
-            JOIN shifts s ON s.id = p.shift_id AND s.guard_id <> p.guard_id
-            WHERE p.absent AND s.status NOT IN ('cancelled', 'canceled')
         ), shift_metrics AS (
             SELECT
-                s.guard_id,
-                COUNT(*)::BIGINT AS total_shifts,
-                COUNT(*) FILTER (WHERE COALESCE(abs.checked_in, false))::BIGINT AS attended_shifts,
-                COUNT(*) FILTER (
-                    WHERE COALESCE(abs.checked_out, false) OR s.status = 'completed'
-                )::BIGINT AS completed_shifts,
-                COUNT(*) FILTER (
-                    WHERE NOT COALESCE(abs.checked_in, false)
-                      AND (COALESCE(p.absent, false) OR s.status IN ('no_show', 'absent'))
-                )::BIGINT AS no_shows,
-                COUNT(*) FILTER (WHERE p.late)::BIGINT AS late_check_ins,
-                COUNT(*) FILTER (WHERE p.on_time AND NOT p.late)::BIGINT AS on_time_check_ins,
-                COUNT(*) FILTER (
-                    WHERE p.on_time OR p.late OR (NOT COALESCE(abs.checked_in, false)
-                        AND (p.absent OR s.status IN ('no_show', 'absent')))
-                )::BIGINT AS tracked_punctuality
-            FROM report_shifts s
-            LEFT JOIN attendance_by_shift abs ON abs.shift_id = s.id AND abs.guard_id = s.guard_id
-            LEFT JOIN punctuality_by_shift p ON p.shift_id = s.id AND p.guard_id = s.guard_id
-            WHERE ($1::TIMESTAMPTZ IS NULL OR s.start_time >= $1)
-              AND ($2::TIMESTAMPTZ IS NULL OR s.start_time < $2)
-              AND (s.start_time <= CURRENT_TIMESTAMP OR COALESCE(abs.checked_in, false))
-            GROUP BY s.guard_id
+                report.guard_id,
+                COUNT(*) AS total_shifts,
+                COUNT(*) FILTER (WHERE report.attended) AS attended_shifts,
+                COUNT(*) FILTER (WHERE report.attended OR report.absent) AS assessed_shifts,
+                COUNT(*) FILTER (WHERE report.status = 'completed') AS completed_shifts,
+                COUNT(*) FILTER (WHERE report.status = 'partial_shift_worked') AS partial_shifts,
+                COUNT(*) FILTER (WHERE report.status = 'authorized_early_release') AS authorized_early_releases,
+                COUNT(*) FILTER (WHERE report.unresolved) AS unresolved_shifts,
+                COUNT(*) FILTER (WHERE report.absent) AS no_shows,
+                COUNT(*) FILTER (WHERE report.punctuality_status = 'late') AS late_check_ins,
+                COUNT(*) FILTER (WHERE report.punctuality_status = 'on_time') AS on_time_check_ins,
+                COUNT(report.punctuality_status) AS tracked_punctuality
+            FROM shift_attendance_reporting report
+            WHERE report.status NOT IN ('cancelled', 'canceled')
+              AND ($1::TIMESTAMPTZ IS NULL OR report.start_time >= $1)
+              AND ($2::TIMESTAMPTZ IS NULL OR report.start_time < $2)
+              AND (report.start_time <= CURRENT_TIMESTAMP OR report.attended)
+            GROUP BY report.guard_id
         ), incident_metrics AS (
             SELECT
                 reported_by AS guard_id,
@@ -640,14 +595,17 @@ pub async fn get_guard_performance_report(
             COALESCE(sm.attended_shifts, 0)::BIGINT AS attended_shifts,
             ROUND(
                 CASE
-                    WHEN COALESCE(sm.total_shifts, 0) > 0
-                    THEN (COALESCE(sm.attended_shifts, 0)::DOUBLE PRECISION / sm.total_shifts::DOUBLE PRECISION) * 100.0
+                    WHEN COALESCE(sm.assessed_shifts, 0) > 0
+                    THEN (COALESCE(sm.attended_shifts, 0)::DOUBLE PRECISION / sm.assessed_shifts::DOUBLE PRECISION) * 100.0
                     ELSE 0.0
                 END::NUMERIC,
                 2
             )::DOUBLE PRECISION AS attendance_rate,
             COALESCE(sm.late_check_ins, 0)::BIGINT AS late_check_ins,
             COALESCE(sm.completed_shifts, 0)::BIGINT AS completed_shifts,
+            COALESCE(sm.partial_shifts, 0)::BIGINT AS partial_shifts,
+            COALESCE(sm.authorized_early_releases, 0)::BIGINT AS authorized_early_releases,
+            COALESCE(sm.unresolved_shifts, 0)::BIGINT AS unresolved_shifts,
             COALESCE(sm.no_shows, 0)::BIGINT AS no_shows,
             COALESCE(im.incident_reports_submitted, 0)::BIGINT AS incident_reports_submitted,
             ROUND(COALESCE(em.average_client_rating, 0)::NUMERIC, 2)::DOUBLE PRECISION AS average_client_rating,
@@ -655,8 +613,8 @@ pub async fn get_guard_performance_report(
             ROUND((
                 (
                     CASE
-                        WHEN COALESCE(sm.total_shifts, 0) > 0
-                        THEN (COALESCE(sm.attended_shifts, 0)::DOUBLE PRECISION / sm.total_shifts::DOUBLE PRECISION) * 100.0
+                        WHEN COALESCE(sm.assessed_shifts, 0) > 0
+                        THEN (COALESCE(sm.attended_shifts, 0)::DOUBLE PRECISION / sm.assessed_shifts::DOUBLE PRECISION) * 100.0
                         ELSE 0.0
                     END * 0.30
                 ) + (

@@ -37,6 +37,9 @@ pub struct DtrRecord {
     pub scheduled_end: DateTime<Utc>,
     pub actual_check_in: Option<DateTime<Utc>>,
     pub actual_check_out: Option<DateTime<Utc>>,
+    pub verified_check_in: Option<DateTime<Utc>>,
+    pub verified_check_out: Option<DateTime<Utc>>,
+    pub verified_hours: Option<f64>,
     pub late_minutes: Option<i32>,
     pub total_hours: Option<f64>,
     pub status: String,
@@ -44,7 +47,12 @@ pub struct DtrRecord {
     pub total_count: i64,
 }
 
-const VALID_STATUSES: [&str; 5] = ["scheduled", "checked_in", "completed", "absent", "no_show"];
+const VALID_STATUSES: &[&str] = &[
+    "scheduled", "awaiting_check_in", "missed_check_in", "attendance_unverified",
+    "checked_in", "in_progress", "active", "completed", "absent", "no_show",
+    "early_checkout_review", "partial_shift_worked", "authorized_early_release",
+    "emergency_departure", "cancelled", "canceled",
+];
 
 fn normalize_date(value: Option<String>, field: &str) -> AppResult<Option<String>> {
     let Some(value) = value else {
@@ -126,46 +134,28 @@ pub async fn get_dtr_report(
                 s.client_site,
                 s.start_time AS scheduled_start,
                 s.end_time AS scheduled_end,
-                a.check_in_time AS actual_check_in,
-                a.check_out_time AS actual_check_out,
-                COALESCE(pr.minutes_late,
-                    CASE
-                        WHEN a.check_in_time IS NOT NULL AND a.check_in_time > s.start_time
-                        THEN GREATEST(0, EXTRACT(EPOCH FROM (a.check_in_time - s.start_time))::INTEGER / 60)
-                        ELSE 0
-                    END
-                ) AS late_minutes,
-                CASE
-                    WHEN a.check_in_time IS NOT NULL AND a.check_out_time IS NOT NULL
-                    THEN ROUND((EXTRACT(EPOCH FROM (a.check_out_time - a.check_in_time)) / 3600.0)::NUMERIC, 2)::DOUBLE PRECISION
-                    ELSE NULL
-                END AS total_hours,
-                CASE
-                    WHEN pr.status = 'no_show' THEN 'no_show'
-                    WHEN a.check_out_time IS NOT NULL OR a.status = 'completed' THEN 'completed'
-                    WHEN a.check_in_time IS NOT NULL OR a.status = 'checked_in' THEN 'checked_in'
-                    WHEN s.end_time < NOW() THEN 'absent'
-                    ELSE 'scheduled'
-                END AS status
+                report.recorded_check_in AS actual_check_in,
+                report.recorded_check_out AS actual_check_out,
+                report.verified_check_in,
+                report.verified_check_out,
+                report.verified_hours,
+                report.minutes_late AS late_minutes,
+                report.recorded_hours AS total_hours,
+                report.status
             FROM shifts s
             INNER JOIN users u ON u.id = s.guard_id
+            INNER JOIN shift_attendance_reporting report
+                ON report.shift_id = s.id AND report.current_assignment
             LEFT JOIN LATERAL (
-                SELECT a1.id, a1.check_in_time, a1.check_out_time, a1.status
+                SELECT a1.id
                 FROM attendance a1
                 WHERE a1.shift_id = s.id AND a1.guard_id = s.guard_id
-                ORDER BY a1.check_in_time DESC
+                ORDER BY a1.check_in_time DESC, a1.id DESC
                 LIMIT 1
             ) a ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT p1.status, p1.minutes_late
-                FROM punctuality_records p1
-                WHERE p1.shift_id = s.id AND p1.guard_id = s.guard_id
-                ORDER BY p1.created_at DESC
-                LIMIT 1
-            ) pr ON TRUE
             WHERE ($1::TEXT IS NULL OR s.guard_id = $1)
-              AND ($2::DATE IS NULL OR s.start_time >= ($2::DATE)::TIMESTAMPTZ)
-              AND ($3::DATE IS NULL OR s.start_time < (($3::DATE + INTERVAL '1 day')::TIMESTAMPTZ))
+              AND ($2::DATE IS NULL OR s.start_time >= ($2::DATE::timestamp AT TIME ZONE 'Asia/Manila'))
+              AND ($3::DATE IS NULL OR s.start_time < (($3::DATE + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila'))
               AND ($4::TEXT IS NULL OR s.client_site ILIKE '%' || $4 || '%')
         )
         SELECT
@@ -178,13 +168,17 @@ pub async fn get_dtr_report(
             scheduled_end,
             actual_check_in,
             actual_check_out,
+            verified_check_in,
+            verified_check_out,
+            verified_hours,
             late_minutes,
             total_hours,
             status,
             COUNT(*) OVER() AS total_count
         FROM dtr_base
-        WHERE ($5::TEXT IS NULL OR status = $5)
-        ORDER BY scheduled_start DESC, guard_name ASC
+        WHERE ($5::TEXT IS NULL OR status = $5
+            OR ($5 = 'checked_in' AND status IN ('in_progress', 'active')))
+        ORDER BY scheduled_start DESC, guard_name ASC, shift_id
         LIMIT $6 OFFSET $7
         "#,
     )

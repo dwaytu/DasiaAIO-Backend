@@ -2049,6 +2049,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/system/version", get(handlers::system::system_version))
         .merge(handlers::post_checks::router())
         .merge(handlers::shift_relief::router())
+        .merge(handlers::attendance_review::router())
         .layer(axum_middleware::from_fn_with_state(
             api_rate_limiter.clone(),
             middleware::rate_limit::api_rate_limit,

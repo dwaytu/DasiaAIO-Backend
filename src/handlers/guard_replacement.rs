@@ -1372,6 +1372,7 @@ pub async fn get_all_shifts(
         client_site: String,
         status: String,
         missed_check_in: bool,
+        reviewable: bool,
         replacement_eligible: bool,
         replacement_status: String,
         replacement_site_id: Option<String>,
@@ -1400,10 +1401,11 @@ pub async fn get_all_shifts(
         r#"SELECT s.id, s.guard_id, u.full_name as guard_name, u.username as guard_username,
          s.start_time, s.end_time, s.client_site,
          attendance_state.status,
-         check_in.missed AS missed_check_in,
+         (attendance_state.status = 'missed_check_in') AS missed_check_in,
+         attendance_state.reviewable,
          (
            s.start_time <= CURRENT_TIMESTAMP AND s.end_time > CURRENT_TIMESTAMP
-           AND (check_in.missed OR s.status IN ('absent', 'no_show'))
+           AND (attendance_state.status IN ('missed_check_in', 'absent', 'no_show'))
            AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.shift_id = s.id)
          ) AS replacement_eligible,
          COALESCE(s.replacement_status, 'not_needed') AS replacement_status,
@@ -1422,12 +1424,7 @@ pub async fn get_all_shifts(
          s.created_at, s.updated_at
          FROM shifts s
          JOIN users u ON s.guard_id = u.id
-         JOIN shift_attendance_states attendance_state ON attendance_state.shift_id = s.id
-         CROSS JOIN LATERAL (
-             SELECT s.status = 'scheduled'
-                 AND s.start_time + COALESCE(s.grace_period_minutes::bigint, $4) * INTERVAL '1 minute' <= CURRENT_TIMESTAMP
-                 AND NOT attendance_state.checked_in AS missed
-         ) check_in
+         JOIN shift_attendance_review_states attendance_state ON attendance_state.shift_id = s.id
          LEFT JOIN LATERAL (
              SELECT COALESCE(MAX(cs.id) FILTER (WHERE cs.id = BTRIM(s.client_site)),
                              CASE WHEN COUNT(*) = 1 THEN MIN(cs.id) END) AS id
@@ -1456,7 +1453,6 @@ pub async fn get_all_shifts(
     .bind(page_size)
     .bind(offset)
     .bind(today_only)
-    .bind(check_in_grace_minutes())
     .fetch_all(db.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
@@ -1668,7 +1664,7 @@ mod tests {
             )
         };
         let Json(before) = shifts(Some("today".into())).await.unwrap();
-        assert_eq!(before["shifts"][0]["status"], "scheduled");
+        assert_eq!(before["shifts"][0]["status"], "missed_check_in");
         assert!(
             matches!(check_in_request().await, Err(AppError::Conflict(message)) if message.contains("current location"))
         );

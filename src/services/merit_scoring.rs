@@ -6,7 +6,6 @@ use crate::error::{AppError, AppResult};
 pub struct MeritInputs {
     pub guard_id: String,
     pub guard_name: String,
-    pub total_shifts: i64,
     pub attended_shifts: i64,
     pub completed_shifts: i64,
     pub on_time: i64,
@@ -23,7 +22,7 @@ fn percentage(count: i64, total: i64) -> Option<f64> {
 
 impl MeritInputs {
     pub fn attendance(&self) -> Option<f64> {
-        percentage(self.attended_shifts, self.total_shifts)
+        percentage(self.attended_shifts, self.attended_shifts + self.no_shows)
     }
 
     pub fn punctuality(&self) -> Option<f64> {
@@ -59,51 +58,18 @@ pub async fn load_merit_inputs(db: &PgPool, guard_id: Option<&str>) -> AppResult
               AND verified = true
               AND COALESCE(approval_status, 'approved') = 'approved'
               AND ($1::TEXT IS NULL OR id = $1)
-        ), attendance_by_shift AS (
-            SELECT a.shift_id, a.guard_id,
-                   BOOL_OR(a.check_in_time IS NOT NULL) AS checked_in,
-                   BOOL_OR(a.check_out_time IS NOT NULL OR a.status IN ('checked_out', 'completed')) AS checked_out
-            FROM attendance a JOIN guards g ON g.id = a.guard_id
-            GROUP BY a.shift_id, a.guard_id
-        ), punctuality_by_shift AS (
-            SELECT p.shift_id, p.guard_id,
-                   MIN(p.scheduled_start_time) AS scheduled_start_time,
-                   BOOL_OR(p.status IN ('early', 'on_time') OR
-                     (p.status = 'present' AND p.is_on_time AND p.actual_check_in_time IS NOT NULL)) AS on_time,
-                   BOOL_OR(p.status = 'late') AS late,
-                   BOOL_OR(p.status IN ('absent', 'no_show')) AS absent
-            FROM punctuality_records p JOIN guards g ON g.id = p.guard_id
-            GROUP BY p.shift_id, p.guard_id
-        ), report_shifts AS (
-            SELECT s.id, s.guard_id, s.start_time, s.status
-            FROM shifts s JOIN guards g ON g.id = s.guard_id
-            WHERE s.status NOT IN ('cancelled', 'canceled')
-            UNION ALL
-            SELECT s.id, p.guard_id, p.scheduled_start_time, 'absent'
-            FROM punctuality_by_shift p JOIN shifts s ON s.id = p.shift_id AND s.guard_id <> p.guard_id
-            WHERE p.absent AND s.status NOT IN ('cancelled', 'canceled')
         ), metrics AS (
-            SELECT s.guard_id,
-                   COUNT(*) AS total_shifts,
-                   COUNT(*) FILTER (WHERE a.checked_in) AS attended_shifts,
-                   COUNT(*) FILTER (WHERE a.checked_out OR s.status = 'completed') AS completed_shifts,
-                   COUNT(*) FILTER (WHERE p.on_time AND NOT p.late) AS on_time,
-                   COUNT(*) FILTER (WHERE p.late) AS late,
-                   COUNT(*) FILTER (
-                       WHERE NOT COALESCE(a.checked_in, false)
-                         AND (p.absent OR s.status IN ('absent', 'no_show'))
-                   ) AS no_shows,
-                   COUNT(*) FILTER (
-                       WHERE p.on_time OR p.late OR (
-                           NOT COALESCE(a.checked_in, false)
-                           AND (p.absent OR s.status IN ('absent', 'no_show'))
-                       )
-                   ) AS tracked_punctuality
-            FROM report_shifts s
-            LEFT JOIN attendance_by_shift a ON a.shift_id = s.id AND a.guard_id = s.guard_id
-            LEFT JOIN punctuality_by_shift p ON p.shift_id = s.id AND p.guard_id = s.guard_id
-            WHERE s.start_time <= CURRENT_TIMESTAMP OR a.checked_in
-            GROUP BY s.guard_id
+            SELECT report.guard_id,
+                   COUNT(*) FILTER (WHERE report.attended) AS attended_shifts,
+                   COUNT(*) FILTER (WHERE report.status = 'completed') AS completed_shifts,
+                   COUNT(*) FILTER (WHERE report.punctuality_status = 'on_time') AS on_time,
+                   COUNT(*) FILTER (WHERE report.punctuality_status = 'late') AS late,
+                   COUNT(*) FILTER (WHERE report.absent) AS no_shows,
+                   COUNT(report.punctuality_status) AS tracked_punctuality
+            FROM shift_attendance_reporting report JOIN guards g ON g.id = report.guard_id
+            WHERE report.status NOT IN ('cancelled', 'canceled')
+              AND (report.start_time <= CURRENT_TIMESTAMP OR report.attended)
+            GROUP BY report.guard_id
         ), reviews AS (
             SELECT e.guard_id, AVG(e.rating)::FLOAT8 AS average_rating, COUNT(*) AS evaluation_count
             FROM client_evaluations e JOIN guards g ON g.id = e.guard_id
@@ -111,7 +77,6 @@ pub async fn load_merit_inputs(db: &PgPool, guard_id: Option<&str>) -> AppResult
             GROUP BY e.guard_id
         )
         SELECT g.id AS guard_id, g.guard_name,
-               COALESCE(m.total_shifts, 0) AS total_shifts,
                COALESCE(m.attended_shifts, 0) AS attended_shifts,
                COALESCE(m.completed_shifts, 0) AS completed_shifts,
                COALESCE(m.on_time, 0) AS on_time,

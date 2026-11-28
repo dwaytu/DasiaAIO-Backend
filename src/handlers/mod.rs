@@ -1,6 +1,7 @@
 pub mod alerts;
 pub mod analytics;
 pub mod armored_cars;
+pub mod attendance_review;
 pub mod audit;
 pub mod auth;
 pub mod clients;

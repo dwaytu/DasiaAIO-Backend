@@ -13,6 +13,7 @@ pub mod notification_delivery;
 pub mod operational_requests;
 pub mod post_check_service;
 pub mod attendance_policy;
+pub mod attendance_review;
 pub mod shift_relief;
 pub mod replacement_scoring_service;
 pub mod road_matching;

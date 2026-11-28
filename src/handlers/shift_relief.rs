@@ -31,7 +31,7 @@ pub fn router() -> Router<Arc<PgPool>> {
         .route_layer(from_fn(require_authenticated))
 }
 
-async fn actor(db: &PgPool, headers: &HeaderMap, role: &str) -> AppResult<TokenClaims> {
+pub(super) async fn actor(db: &PgPool, headers: &HeaderMap, role: &str) -> AppResult<TokenClaims> {
     let claims = utils::require_min_role(headers, role)?;
     let actor_role = utils::normalize_role(&claims.role);
     if role == "guard" && actor_role != "guard" {
