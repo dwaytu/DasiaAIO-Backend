@@ -1910,6 +1910,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
         )
         .route(
+            "/api/mdr/resource-workbook/:kind",
+            get(handlers::mdr::export_resource_workbook).route_layer(axum_middleware::from_fn(
+                middleware::authz::require_mdr_management,
+            )),
+        )
+        .route(
             "/api/mdr/export",
             get(handlers::mdr::export_current_resources).route_layer(axum_middleware::from_fn(
                 middleware::authz::require_mdr_management,

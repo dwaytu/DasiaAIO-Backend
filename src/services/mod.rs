@@ -9,6 +9,7 @@ pub mod mdr_data_cleansing;
 pub mod mdr_import_service;
 pub mod merit_scoring;
 pub mod mdr_resource_service;
+pub mod mdr_workbook_service;
 pub mod notification_delivery;
 pub mod operational_requests;
 pub mod post_check_service;

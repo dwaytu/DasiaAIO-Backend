@@ -12,7 +12,9 @@ use std::sync::Arc;
 use crate::{
     error::{AppError, AppResult},
     models::{MdrImportBatch, MdrStagingRow},
-    services::{mdr_data_cleansing, mdr_import_service, mdr_resource_service},
+    services::{
+        mdr_data_cleansing, mdr_import_service, mdr_resource_service, mdr_workbook_service,
+    },
     utils,
 };
 
@@ -48,6 +50,7 @@ pub struct MdrImportRequest {
     pub report_month: String,
     pub branch: Option<String>,
     pub sheets: MdrSheets,
+    pub resource_rows: Option<Vec<mdr_workbook_service::ResourceRow>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,8 +126,6 @@ pub async fn import_mdr(
     let claims =
         utils::extract_bearer_token(&headers).and_then(|token| utils::verify_token(&token))?;
 
-    let batch_id = utils::generate_id();
-
     let all_rows: Vec<&MdrRowInput> = body
         .sheets
         .main_roster
@@ -134,6 +135,33 @@ pub async fn import_mdr(
         .chain(body.sheets.returned_firearms.iter())
         .collect();
 
+    if let Some(rows) = body.resource_rows {
+        if !all_rows.is_empty() {
+            return Err(AppError::BadRequest(
+                "Upload a resource workbook and an MDR roster separately.".into(),
+            ));
+        }
+        return mdr_workbook_service::stage(
+            pool.as_ref(),
+            &claims.sub,
+            &body.filename,
+            &body.report_month,
+            rows,
+        )
+        .await
+        .map(Json);
+    }
+
+    if all_rows.iter().any(|row| {
+        mdr_data_cleansing::normalize_optional_text(row.section.as_deref())
+            .is_some_and(|value| value.eq_ignore_ascii_case(mdr_workbook_service::SECTION))
+    }) {
+        return Err(AppError::BadRequest(
+            "Resource rows must come from a People & Resources workbook.".into(),
+        ));
+    }
+
+    let batch_id = utils::generate_id();
     sqlx::query(
         "INSERT INTO mdr_import_batches (id, filename, report_month, branch, uploaded_by, status, total_rows) VALUES ($1, $2, $3, $4, $5, 'staging', $6)",
     )
@@ -378,6 +406,17 @@ pub async fn import_mdr(
     })))
 }
 
+pub async fn export_resource_workbook(
+    State(pool): State<Arc<PgPool>>,
+    Path(kind): Path<mdr_workbook_service::ResourceKind>,
+) -> AppResult<impl IntoResponse> {
+    let records = mdr_workbook_service::export(pool.as_ref(), kind).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(records),
+    ))
+}
+
 /// GET /api/mdr/export
 pub async fn export_current_resources(
     State(pool): State<Arc<PgPool>>,
@@ -535,7 +574,9 @@ pub async fn get_batch_review(
             .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
     let items = sqlx::query_as::<_, MdrStagingRow>(
-        "SELECT * FROM mdr_staging_rows WHERE batch_id = $1 ORDER BY row_number LIMIT $2 OFFSET $3",
+        "SELECT * FROM mdr_staging_rows WHERE batch_id = $1 ORDER BY
+         CASE WHEN section = 'resource_workbook' AND match_status = 'matched' THEN 0 ELSE 1 END,
+         row_number LIMIT $2 OFFSET $3",
     )
     .bind(&id)
     .bind(page_size)
@@ -581,17 +622,22 @@ pub async fn resolve_staging_row(
         ));
     }
 
-    let row_context = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
-        "SELECT batch_id, match_status, validation_errors FROM mdr_staging_rows WHERE id = $1",
+    let row_context = sqlx::query_as::<_, (String, String, Option<serde_json::Value>, Option<String>)>(
+        "SELECT batch_id, match_status, validation_errors, section FROM mdr_staging_rows WHERE id = $1",
     )
     .bind(&id)
     .fetch_optional(pool.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-    let Some((batch_id, previous_status, validation_errors)) = row_context else {
+    let Some((batch_id, previous_status, validation_errors, section)) = row_context else {
         return Err(AppError::NotFound("Staging row not found".to_string()));
     };
+    if section.as_deref() == Some(mdr_workbook_service::SECTION) {
+        return Err(AppError::BadRequest(
+            "Edit the Excel workbook and upload it again to revise resource changes.".into(),
+        ));
+    }
 
     let batch_status =
         sqlx::query_scalar::<_, String>("SELECT status FROM mdr_import_batches WHERE id = $1")

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::{
     error::{AppError, AppResult},
-    services::mdr_data_cleansing,
+    services::{mdr_data_cleansing, mdr_workbook_service},
     utils,
 };
 
@@ -45,6 +45,8 @@ pub struct CommitSummary {
     pub clients_updated: i32,
     pub guards_created: i32,
     pub guards_updated: i32,
+    pub accounts_updated: i32,
+    pub client_sites_updated: i32,
     pub firearms_created: i32,
     pub firearms_updated: i32,
     pub allocations_created: i32,
@@ -510,10 +512,14 @@ pub async fn commit_batch(
     batch_id: &str,
     committed_by: &str,
 ) -> AppResult<CommitSummary> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to begin transaction: {}", e)))?;
     let batch_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM mdr_import_batches WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM mdr_import_batches WHERE id = $1 FOR UPDATE")
             .bind(batch_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
@@ -528,32 +534,40 @@ pub async fn commit_batch(
         None => return Err(AppError::NotFound("Batch not found".to_string())),
     }
 
-    let unresolved = unresolved_breakdown(pool, batch_id).await?;
-    if unresolved.total > 0 {
-        return Err(AppError::BadRequest(format!(
-            "Commit blocked: {} unresolved rows remain (pending: {}, ambiguous: {}, error: {}). Resolve all unresolved rows first.",
-            unresolved.total, unresolved.pending, unresolved.ambiguous, unresolved.errors
-        )));
-    }
-
     let rows = sqlx::query_as::<_, crate::models::MdrStagingRow>(
-        "SELECT * FROM mdr_staging_rows WHERE batch_id = $1 ORDER BY row_number",
+        "SELECT * FROM mdr_staging_rows WHERE batch_id = $1 ORDER BY row_number FOR UPDATE",
     )
     .bind(batch_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Failed to begin transaction: {}", e)))?;
+    let pending = rows
+        .iter()
+        .filter(|row| row.match_status == "pending")
+        .count();
+    let ambiguous = rows
+        .iter()
+        .filter(|row| row.match_status == "ambiguous")
+        .count();
+    let errors = rows
+        .iter()
+        .filter(|row| row.match_status == "error")
+        .count();
+    let unresolved = pending + ambiguous + errors;
+    if unresolved > 0 {
+        return Err(AppError::BadRequest(format!(
+            "Commit blocked: {unresolved} unresolved rows remain (pending: {pending}, ambiguous: {ambiguous}, error: {errors}). Resolve all unresolved rows first."
+        )));
+    }
 
     let mut summary = CommitSummary {
         clients_created: 0,
         clients_updated: 0,
         guards_created: 0,
         guards_updated: 0,
+        accounts_updated: 0,
+        client_sites_updated: 0,
         firearms_created: 0,
         firearms_updated: 0,
         allocations_created: 0,
@@ -576,6 +590,21 @@ pub async fn commit_batch(
         }
 
         let section = row.section.as_deref().unwrap_or("clients");
+
+        if section == mdr_workbook_service::SECTION {
+            use mdr_workbook_service::ResourceKind;
+            let payload = row.raw_payload.as_ref().ok_or_else(|| {
+                AppError::BadRequest("Missing staged resource workbook row.".into())
+            })?;
+            match mdr_workbook_service::apply(&mut tx, payload).await? {
+                ResourceKind::Guards => summary.guards_updated += 1,
+                ResourceKind::Accounts => summary.accounts_updated += 1,
+                ResourceKind::Firearms => summary.firearms_updated += 1,
+                ResourceKind::Vehicles => summary.armored_cars_updated += 1,
+                ResourceKind::ClientSites => summary.client_sites_updated += 1,
+            }
+            continue;
+        }
 
         // Vehicles are managed manually. Keep this guard for batches created by
         // older server versions or direct API clients that still submit armored rows.
