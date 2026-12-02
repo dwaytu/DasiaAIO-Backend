@@ -1,0 +1,76 @@
+name: Static analysis
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-analysis-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+          queries: security-extended
+
+      - name: Analyze source
+        id: analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          upload: never
+          output: ${{ runner.temp }}/sentinel-codeql-sarif
+
+      - name: Check severity totals
+        env:
+          SARIF_DIR: ${{ steps.analyze.outputs.sarif-output }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          location = os.environ.get("SARIF_DIR")
+          reports = sorted(Path(location).glob("*.sarif")) if location else []
+          if not reports:
+              raise SystemExit("CodeQL did not generate a SARIF report.")
+
+          findings = Counter()
+          analyzed = False
+          for report in reports:
+              for run in json.loads(report.read_text(encoding="utf-8"))["runs"]:
+                  analyzed = True
+                  tool = run["tool"]
+                  rules = {
+                      rule["id"]: rule.get("properties", {})
+                      for component in (tool["driver"], *tool.get("extensions", []))
+                      for rule in component.get("rules", [])
+                  }
+                  for result in run.get("results", []):
+                      score = float(rules.get(result.get("ruleId"), {}).get("security-severity", 0))
+                      severity = "critical" if score >= 9 else "high" if score >= 7 else "other"
+                      findings[severity] += 1
+
+          if not analyzed:
+              raise SystemExit("CodeQL did not record an analysis run.")
+
+          for severity in ("critical", "high", "other"):
+              print(f"CodeQL {severity}: {findings[severity]}")
+          if findings["critical"] or findings["high"]:
+              raise SystemExit("High-severity CodeQL findings require private review.")
+          PY
