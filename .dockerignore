@@ -11,6 +11,18 @@ target/
 # Local env files
 .env
 .env.*
+**/.env
+**/.env.*
+**/*.dump
+**/*.backup
+**/*.sql.gz
+**/*-db-backup-*.sql
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.keystore
+**/*.jks
+tmp/
 
 # IDE / editor
 .vscode

@@ -1,0 +1,114 @@
+name: Security checks
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  introduced-content:
+    if: ${{ github.event_name != 'push' || !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check introduced secrets and database exports
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          zero_sha=0000000000000000000000000000000000000000
+
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            base="$PR_BASE"
+            head="$PR_HEAD"
+          else
+            base="$PUSH_BASE"
+            head="$PUSH_HEAD"
+          fi
+
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$head^{commit}" 2>/dev/null; then
+            echo "::error::The head commit is unavailable for security scanning."
+            exit 1
+          fi
+
+          range="$head"
+          if [[ "$base" == "$zero_sha" && "$EVENT_NAME" == push ]]; then
+            # A new branch has no prior tip. Use the default branch as its baseline.
+            if [[ "$EVENT_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+              default_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+              if ! git check-ref-format "$default_ref" || ! base="$(git rev-parse --verify "$default_ref^{commit}" 2>/dev/null)"; then
+                echo "::error::The default branch is unavailable for security scanning."
+                exit 1
+              fi
+            fi
+          fi
+          if [[ "$base" != "$zero_sha" || "$EVENT_NAME" != push ]]; then
+            if [[ ! "$base" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              echo "::error::The base commit is unavailable for security scanning."
+              exit 1
+            fi
+            range="$base..$head"
+          fi
+
+          # Diff merge commits against the automatic merge to include handwritten changes.
+          if ! git log --full-history --diff-merges=remerge --format= --name-only \
+            --diff-filter=ACMR -z "$range" -- > "$scratch/paths" 2>/dev/null; then
+            echo "::error::The database export check did not complete successfully."
+            exit 1
+          fi
+          while IFS= read -r -d '' path; do
+            case "${path,,}" in
+              *.dump|*.dump.*|*.backup|*.backup.*|*.pgdump|*.pgbackup|*.sql.gz|*.sql.zip|*backup*.sql|*dump*.sql)
+                echo "::error::An introduced commit contains a database export path. Use restricted backup storage."
+                exit 1
+                ;;
+            esac
+          done < "$scratch/paths"
+
+          archive=gitleaks_8.30.1_linux_x64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$archive" \
+            --output "$scratch/$archive"
+          (
+            cd "$scratch"
+            printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$archive" \
+              | sha256sum --check --status
+            tar -xzf "$archive" gitleaks
+          )
+
+          # Give the scanner only Git objects so checkout files cannot override its ignore policy.
+          git init --bare --quiet "$scratch/repository"
+          git rev-parse --path-format=absolute --git-path objects > "$scratch/repository/objects/info/alternates"
+          printf '[extend]\nuseDefault = true\n' > "$scratch/gitleaks.toml"
+          touch "$scratch/gitleaksignore"
+          if "$scratch/gitleaks" git "$scratch/repository" --config "$scratch/gitleaks.toml" \
+            --gitleaks-ignore-path "$scratch/gitleaksignore" --ignore-gitleaks-allow \
+            --log-opts="--full-history --diff-merges=remerge --no-ext-diff --no-textconv $range" \
+            --exit-code=23 --redact=100 --no-banner >/dev/null 2>&1; then
+            echo "No secret patterns found in introduced commits."
+          else
+            result=$?
+            if [[ "$result" == 23 ]]; then
+              echo "::error::A secret pattern was found in introduced commits. Review locally with a redacted scanner."
+            else
+              echo "::error::The secret scanner did not complete successfully."
+            fi
+            exit 1
+          fi
