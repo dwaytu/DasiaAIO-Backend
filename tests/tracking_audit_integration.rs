@@ -3,6 +3,7 @@ use jsonwebtoken::{encode, EncodingKey, Header};
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::env;
 use uuid::Uuid;
@@ -527,6 +528,293 @@ async fn invalid_credentials_do_not_reveal_approval_state() -> Result<(), Box<dy
     assert_eq!(events, 2);
     assert_eq!(entries_with_sensitive_metadata, 0);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_and_password_changes_revoke_affected_sessions(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+
+    let (base_url, db) = connect_fixture().await?;
+    let password = format!("Fixture!{}", Uuid::new_v4());
+    let guard = create_fixture_user(&db, "guard", &bcrypt::hash(&password, 12)?).await?;
+    let admin = create_fixture_user(&db, "admin", "fixture-only").await?;
+    let client = Client::new();
+    let login = format!("{base_url}/api/auth/login");
+    let refresh = format!("{base_url}/api/auth/refresh");
+    let status = format!("{base_url}/api/legal/consent/status");
+    let credentials = json!({ "identifier": guard, "password": password });
+
+    let mut devices = Vec::new();
+    for _ in 0..2 {
+        devices.push(
+            response_json(
+                client
+                    .post(&login)
+                    .json(&credentials)
+                    .send()
+                    .await?
+                    .error_for_status()?,
+            )
+            .await,
+        );
+    }
+    let first_refresh = devices[0]["refreshToken"]
+        .as_str()
+        .expect("missing first session refresh");
+    let second_access = devices[1]["token"]
+        .as_str()
+        .expect("missing second session access");
+    let second_refresh = devices[1]["refreshToken"]
+        .as_str()
+        .expect("missing second session refresh");
+    let refresh_request = json!({ "refreshToken": first_refresh });
+    let (rotation_one, rotation_two) = tokio::join!(
+        client.post(&refresh).json(&refresh_request).send(),
+        client.post(&refresh).json(&refresh_request).send(),
+    );
+    let (one, two) = (rotation_one?, rotation_two?);
+    let (winner, rejected) = if one.status().is_success() {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    let rotated = response_json(winner.error_for_status()?).await;
+    let rotated_access = rotated["token"].as_str().expect("missing rotated access");
+
+    let consent = response_json(
+        client
+            .post(format!("{base_url}/api/legal/consent"))
+            .bearer_auth(rotated_access)
+            .json(&json!({
+                "termsAccepted": true,
+                "privacyAccepted": true,
+                "acceptableUseAccepted": true,
+            }))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert!(consent["refreshToken"].is_null());
+    let consent_access = consent["token"].as_str().expect("missing consent access");
+    assert_eq!(
+        client
+            .get(&status)
+            .bearer_auth(consent_access)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    client
+        .post(format!("{base_url}/api/auth/logout"))
+        .json(&refresh_request)
+        .send()
+        .await?
+        .error_for_status()?;
+    let revoked = sqlx::query_scalar::<_, i64>(
+        "SELECT (metadata->>'sessionsRevoked')::BIGINT FROM audit_logs WHERE actor_user_id = $1 AND action_key = 'AUTH_LOGOUT'",
+    )
+    .bind(&guard)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(revoked, 1);
+    for token in [
+        devices[0]["token"].as_str().unwrap(),
+        rotated_access,
+        consent_access,
+    ] {
+        assert_eq!(
+            client
+                .get(&status)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        client
+            .get(&status)
+            .bearer_auth(second_access)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let legacy_access = build_token("guard", &guard);
+    assert_eq!(
+        client
+            .get(&status)
+            .bearer_auth(&legacy_access)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let changed_password = format!("Replacement!{}", Uuid::new_v4());
+    let changed = response_json(
+        client
+            .post(format!("{base_url}/api/users/{guard}/password/change"))
+            .bearer_auth(second_access)
+            .json(&json!({ "currentPassword": password, "newPassword": changed_password }))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    let replacement_access = changed["token"]
+        .as_str()
+        .expect("missing replacement access");
+    let replacement_refresh = changed["refreshToken"]
+        .as_str()
+        .expect("missing replacement refresh");
+    for token in [second_access, legacy_access.as_str()] {
+        assert_eq!(
+            client
+                .get(&status)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        client
+            .post(&refresh)
+            .json(&json!({"refreshToken": second_refresh}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&status)
+            .bearer_auth(replacement_access)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let temporary_password = format!("Temporary!{}", Uuid::new_v4());
+    client
+        .post(format!("{base_url}/api/users/{guard}/password"))
+        .bearer_auth(build_token("admin", &admin))
+        .json(&json!({ "password": temporary_password }))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        client
+            .get(&status)
+            .bearer_auth(replacement_access)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(&refresh)
+            .json(&json!({"refreshToken": replacement_refresh}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let temporary_session = response_json(
+        client
+            .post(&login)
+            .json(&json!({"identifier": guard, "password": temporary_password}))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert_eq!(temporary_session["user"]["mustChangePassword"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn superadmin_recovery_revokes_access_and_allows_sign_in(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let password = format!("Fixture!{}", Uuid::new_v4());
+    let id = create_fixture_user(&db, "superadmin", &bcrypt::hash(&password, 12)?).await?;
+    let client = Client::new();
+    let login = format!("{base_url}/api/auth/login");
+    let session = response_json(
+        client
+            .post(&login)
+            .json(&json!({"identifier": id, "password": password}))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    let code = format!("{:08}", rand::random::<u32>() % 100_000_000);
+    let digest = format!("{:x}", Sha256::digest(code.as_bytes()));
+    sqlx::query("INSERT INTO password_reset_tokens(user_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '10 minutes')")
+        .bind(&id).bind(digest).execute(&db).await?;
+    let email = format!("{id}@integration.local");
+    let new_password = format!("Recovery!{}", Uuid::new_v4());
+    client
+        .post(format!("{base_url}/api/auth/reset-password"))
+        .json(&json!({"email": email, "code": code, "new_password": new_password}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let audit = format!("{base_url}/api/audit/logs");
+    assert_eq!(
+        client
+            .get(&audit)
+            .bearer_auth(session["token"].as_str().unwrap())
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/auth/refresh"))
+            .json(&json!({"refreshToken": session["refreshToken"]}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let recovered = response_json(
+        client
+            .post(&login)
+            .json(&json!({"identifier": id, "password": new_password}))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert_eq!(
+        client
+            .get(&audit)
+            .bearer_auth(recovered["token"].as_str().unwrap())
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
     Ok(())
 }
 

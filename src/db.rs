@@ -2347,6 +2347,48 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
         ))
     })?;
 
+    sqlx::query(
+        "ALTER TABLE refresh_token_sessions ADD COLUMN IF NOT EXISTS session_family VARCHAR(64)",
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Failed to add session family: {e}")))?;
+
+    sqlx::query(
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS credential_epoch BIGINT NOT NULL DEFAULT 0",
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Failed to add credential epoch: {e}")))?;
+
+    sqlx::query(
+        r#"CREATE OR REPLACE FUNCTION sentinel_bump_credential_epoch() RETURNS trigger
+           LANGUAGE plpgsql AS $$
+           BEGIN
+               IF NEW.password IS DISTINCT FROM OLD.password THEN
+                   NEW.credential_epoch := OLD.credential_epoch + 1;
+               END IF;
+               RETURN NEW;
+           END;
+           $$"#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| {
+        AppError::DatabaseError(format!("Failed to define credential epoch trigger: {e}"))
+    })?;
+
+    sqlx::query(
+        r#"CREATE OR REPLACE TRIGGER sentinel_user_password_changed
+           BEFORE UPDATE OF password ON users
+           FOR EACH ROW EXECUTE FUNCTION sentinel_bump_credential_epoch()"#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| {
+        AppError::DatabaseError(format!("Failed to install credential epoch trigger: {e}"))
+    })?;
+
     // Create audit logs table for centralized write-traceability.
     sqlx::query(
         r#"
@@ -2532,6 +2574,7 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
         "CREATE INDEX IF NOT EXISTS idx_auth_login_attempts_last_failed ON auth_login_attempts(last_failed_at)",
         "CREATE INDEX IF NOT EXISTS idx_refresh_token_sessions_user_active ON refresh_token_sessions(user_id, revoked_at, expires_at)",
         "CREATE INDEX IF NOT EXISTS idx_refresh_token_sessions_expires_at ON refresh_token_sessions(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_refresh_token_sessions_active_family ON refresh_token_sessions(user_id, session_family) WHERE revoked_at IS NULL",
     ] {
         sqlx::query(index)
             .execute(pool)

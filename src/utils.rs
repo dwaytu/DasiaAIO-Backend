@@ -35,6 +35,10 @@ pub struct TokenClaims {
     // Existing access tokens predate the purpose claim. Refresh tokens always carried it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token_type: Option<String>,
+    #[serde(default)]
+    pub credential_epoch: i64,
+    #[serde(default)]
+    pub session_family: Option<String>,
     pub exp: i64, // expiration time
     pub iat: i64, // issued at time
 }
@@ -48,6 +52,10 @@ pub struct RefreshTokenClaims {
     pub legal_consent_accepted: bool,
     pub token_type: String,
     pub jti: String,
+    #[serde(default)]
+    pub credential_epoch: i64,
+    #[serde(default)]
+    pub session_family: Option<String>,
     pub exp: i64,
     pub iat: i64,
 }
@@ -66,11 +74,23 @@ fn jwt_secret() -> AppResult<String> {
     Ok(secret)
 }
 
+#[cfg(test)]
 pub fn generate_access_token(
     user_id: &str,
     email: &str,
     role: &str,
     legal_consent_accepted: bool,
+) -> AppResult<String> {
+    generate_session_access_token(user_id, email, role, legal_consent_accepted, 0, None)
+}
+
+pub fn generate_session_access_token(
+    user_id: &str,
+    email: &str,
+    role: &str,
+    legal_consent_accepted: bool,
+    credential_epoch: i64,
+    session_family: Option<&str>,
 ) -> AppResult<String> {
     let secret = jwt_secret()?;
     let expiry_hours = std::env::var("JWT_EXPIRY_HOURS")
@@ -85,6 +105,8 @@ pub fn generate_access_token(
         role: role.to_string(),
         legal_consent_accepted,
         token_type: Some("access".to_string()),
+        credential_epoch,
+        session_family: session_family.map(str::to_owned),
         exp: (Utc::now() + Duration::hours(expiry_hours)).timestamp(),
         iat: Utc::now().timestamp(),
     };
@@ -102,6 +124,8 @@ pub fn generate_refresh_token(
     email: &str,
     role: &str,
     legal_consent_accepted: bool,
+    credential_epoch: i64,
+    session_family: &str,
 ) -> AppResult<String> {
     let secret = jwt_secret()?;
     let refresh_hours = std::env::var("JWT_REFRESH_EXPIRY_HOURS")
@@ -117,6 +141,8 @@ pub fn generate_refresh_token(
         legal_consent_accepted,
         token_type: "refresh".to_string(),
         jti: uuid::Uuid::new_v4().to_string(),
+        credential_epoch,
+        session_family: Some(session_family.to_owned()),
         exp: (Utc::now() + Duration::hours(refresh_hours)).timestamp(),
         iat: Utc::now().timestamp(),
     };
@@ -570,6 +596,8 @@ mod tests {
             role: role.to_string(),
             legal_consent_accepted: true,
             token_type: None,
+            credential_epoch: 0,
+            session_family: None,
             exp: (now + lifetime).timestamp(),
             iat: now.timestamp(),
         };
@@ -592,6 +620,8 @@ mod tests {
             legal_consent_accepted: true,
             token_type: "refresh".to_string(),
             jti: "test-jti".to_string(),
+            credential_epoch: 0,
+            session_family: None,
             exp: (now + Duration::hours(24)).timestamp(),
             iat: now.timestamp(),
         };

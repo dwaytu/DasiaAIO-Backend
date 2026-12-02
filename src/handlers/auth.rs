@@ -93,11 +93,12 @@ struct RefreshTokenContext {
     email: String,
     role: String,
     legal_consent_accepted: bool,
+    credential_epoch: i64,
 }
 
 async fn load_refresh_token_context(db: &PgPool, user_id: &str) -> AppResult<RefreshTokenContext> {
     let user = sqlx::query(
-        r#"SELECT email, role, verified, COALESCE(approval_status, 'approved') AS approval_status, consent_accepted_at
+        r#"SELECT email, role, verified, COALESCE(approval_status, 'approved') AS approval_status, consent_accepted_at, credential_epoch
            FROM users
            WHERE id = $1
              AND LOWER(BTRIM(COALESCE(status, 'active'))) = 'active'"#,
@@ -153,6 +154,9 @@ async fn load_refresh_token_context(db: &PgPool, user_id: &str) -> AppResult<Ref
         email,
         role,
         legal_consent_accepted: consent_accepted_at.is_some(),
+        credential_epoch: user.try_get("credential_epoch").map_err(|e| {
+            AppError::DatabaseError(format!("Failed to read refresh credential epoch: {e}"))
+        })?,
     })
 }
 
@@ -249,8 +253,8 @@ async fn clear_login_failures(db: &PgPool, keys: &[String]) -> AppResult<()> {
     Ok(())
 }
 
-async fn store_refresh_session(
-    db: &PgPool,
+async fn store_refresh_session<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     user_id: &str,
     refresh_token: &str,
     claims: &utils::RefreshTokenClaims,
@@ -262,8 +266,8 @@ async fn store_refresh_session(
 
     sqlx::query(
         r#"INSERT INTO refresh_token_sessions (
-                jti, user_id, token_hash, issued_at, expires_at, source_ip, user_agent
-           ) VALUES ($1, $2, $3, NOW(), $4, $5, $6)"#,
+                jti, user_id, token_hash, issued_at, expires_at, source_ip, user_agent, session_family
+           ) VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7)"#,
     )
     .bind(&claims.jti)
     .bind(user_id)
@@ -271,13 +275,46 @@ async fn store_refresh_session(
     .bind(expires_at)
     .bind(source_ip)
     .bind(user_agent)
-    .execute(db)
+    .bind(&claims.session_family)
+    .execute(executor)
     .await
     .map_err(|e| {
         AppError::DatabaseError(format!("Failed to persist refresh token session: {}", e))
     })?;
 
     Ok(())
+}
+
+pub(super) async fn issue_new_session<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    user_id: &str,
+    email: &str,
+    role: &str,
+    legal_consent_accepted: bool,
+    credential_epoch: i64,
+    source_ip: &str,
+    user_agent: Option<&str>,
+) -> AppResult<(String, String)> {
+    let family = uuid::Uuid::new_v4().to_string();
+    let token = utils::generate_session_access_token(
+        user_id,
+        email,
+        role,
+        legal_consent_accepted,
+        credential_epoch,
+        Some(&family),
+    )?;
+    let refresh = utils::generate_refresh_token(
+        user_id,
+        email,
+        role,
+        legal_consent_accepted,
+        credential_epoch,
+        &family,
+    )?;
+    let claims = utils::verify_refresh_token(&refresh)?;
+    store_refresh_session(executor, user_id, &refresh, &claims, source_ip, user_agent).await?;
+    Ok((token, refresh))
 }
 
 async fn rotate_refresh_session(
@@ -290,15 +327,24 @@ async fn rotate_refresh_session(
     user_agent: Option<&str>,
 ) -> AppResult<()> {
     let current_hash = utils::hash_token(current_refresh_token);
-    let new_hash = utils::hash_token(new_refresh_token);
-    let new_expires_at = refresh_expiry_datetime(new_claims.exp)?;
-
     let mut tx = db.begin().await.map_err(|e| {
         AppError::DatabaseError(format!(
             "Failed to start refresh rotation transaction: {}",
             e
         ))
     })?;
+
+    let current_epoch =
+        sqlx::query_scalar::<_, i64>("SELECT credential_epoch FROM users WHERE id = $1 FOR UPDATE")
+            .bind(&current_claims.sub)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Failed to lock refresh account: {e}")))?;
+    if current_epoch != Some(current_claims.credential_epoch) {
+        return Err(AppError::Unauthorized(
+            "Invalid refresh token session".to_string(),
+        ));
+    }
 
     let updated = sqlx::query(
         r#"UPDATE refresh_token_sessions
@@ -333,22 +379,15 @@ async fn rotate_refresh_session(
         ));
     }
 
-    sqlx::query(
-        r#"INSERT INTO refresh_token_sessions (
-                jti, user_id, token_hash, issued_at, expires_at, source_ip, user_agent
-           ) VALUES ($1, $2, $3, NOW(), $4, $5, $6)"#,
+    store_refresh_session(
+        &mut *tx,
+        &current_claims.sub,
+        new_refresh_token,
+        new_claims,
+        source_ip,
+        user_agent,
     )
-    .bind(&new_claims.jti)
-    .bind(&current_claims.sub)
-    .bind(new_hash)
-    .bind(new_expires_at)
-    .bind(source_ip)
-    .bind(user_agent)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        AppError::DatabaseError(format!("Failed to persist rotated refresh token: {}", e))
-    })?;
+    .await?;
 
     tx.commit().await.map_err(|e| {
         AppError::DatabaseError(format!(
@@ -583,7 +622,7 @@ pub async fn login(
 
     // Find user by email, username, or phone
     let user = sqlx::query(
-        r#"SELECT id, email, username, password, role, full_name, phone_number, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, must_change_password, COALESCE(approval_status, 'approved') AS approval_status, LOWER(BTRIM(COALESCE(status, 'active'))) = 'active' AS account_active, consent_accepted_at, consent_version, created_at, updated_at FROM users
+        r#"SELECT id, email, username, password, role, full_name, phone_number, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, must_change_password, COALESCE(approval_status, 'approved') AS approval_status, LOWER(BTRIM(COALESCE(status, 'active'))) = 'active' AS account_active, consent_accepted_at, consent_version, credential_epoch, created_at, updated_at FROM users
            WHERE email = $1 OR username = $1 OR phone_number = $1"#
     )
     .bind(identifier)
@@ -726,16 +765,16 @@ pub async fn login(
 
     clear_login_failures(db.as_ref(), &[user_key, ip_key]).await?;
 
-    // Generate JWT access + refresh tokens
-    let token = utils::generate_access_token(&id, &email, &role, legal_consent_accepted)?;
-    let refresh_token = utils::generate_refresh_token(&id, &email, &role, legal_consent_accepted)?;
-    let refresh_claims = utils::verify_refresh_token(&refresh_token)?;
-
-    store_refresh_session(
+    let credential_epoch = user.try_get("credential_epoch").map_err(|e| {
+        AppError::DatabaseError(format!("Failed to read login credential epoch: {e}"))
+    })?;
+    let (token, refresh_token) = issue_new_session(
         db.as_ref(),
         &id,
-        &refresh_token,
-        &refresh_claims,
+        &email,
+        &role,
+        legal_consent_accepted,
+        credential_epoch,
         &requester,
         user_agent.as_deref(),
     )
@@ -834,17 +873,27 @@ pub async fn refresh_token(
         }
     };
 
-    let token = utils::generate_access_token(
+    if refresh_context.credential_epoch != claims.credential_epoch {
+        return Err(AppError::Unauthorized(
+            "Invalid refresh token session".to_string(),
+        ));
+    }
+    let family = claims.session_family.as_deref().unwrap_or(&claims.jti);
+    let token = utils::generate_session_access_token(
         &claims.sub,
         &refresh_context.email,
         &refresh_context.role,
         refresh_context.legal_consent_accepted,
+        refresh_context.credential_epoch,
+        Some(family),
     )?;
     let refresh_token = utils::generate_refresh_token(
         &claims.sub,
         &refresh_context.email,
         &refresh_context.role,
         refresh_context.legal_consent_accepted,
+        refresh_context.credential_epoch,
+        family,
     )?;
     let new_claims = utils::verify_refresh_token(&refresh_token)?;
 
@@ -920,30 +969,52 @@ pub async fn logout(
     match utils::verify_refresh_token(payload.refresh_token.trim()) {
         Ok(claims) => {
             let token_hash = utils::hash_token(payload.refresh_token.trim());
-            let _ = sqlx::query(
-                r#"UPDATE refresh_token_sessions
+            let family = claims.session_family.as_deref().unwrap_or(&claims.jti);
+            let mut tx = db.begin().await.map_err(|e| {
+                AppError::DatabaseError(format!("Failed to start logout transaction: {e}"))
+            })?;
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(&claims.sub)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AppError::DatabaseError(format!("Failed to lock logout account: {e}"))
+                })?;
+            let revoked = sqlx::query(
+                r#"UPDATE refresh_token_sessions AS active
                    SET revoked_at = NOW(),
                        last_used_at = NOW()
-                   WHERE jti = $1
-                     AND user_id = $2
-                     AND token_hash = $3
-                     AND revoked_at IS NULL"#,
+                   WHERE active.user_id = $2
+                     AND (active.session_family = $4 OR active.jti = $1)
+                     AND active.revoked_at IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM refresh_token_sessions AS presented
+                         WHERE presented.jti = $1 AND presented.user_id = $2
+                           AND presented.token_hash = $3
+                     )"#,
             )
             .bind(&claims.jti)
             .bind(&claims.sub)
             .bind(token_hash)
-            .execute(db.as_ref())
-            .await;
+            .bind(family)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AppError::DatabaseError(format!("Failed to revoke session family: {e}"))
+            })?;
+            tx.commit().await.map_err(|e| {
+                AppError::DatabaseError(format!("Failed to commit logout transaction: {e}"))
+            })?;
 
             log_security_event(
                 db.as_ref(),
                 Some(&claims.sub),
                 "AUTH_LOGOUT",
                 "success",
-                "Refresh token revoked on logout",
+                "Logout request completed",
                 &requester,
                 user_agent.as_deref(),
-                json!({ "jti": claims.jti }),
+                json!({ "jti": claims.jti, "sessionsRevoked": revoked.rows_affected() }),
             )
             .await;
         }

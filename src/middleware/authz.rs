@@ -42,9 +42,17 @@ pub async fn validate_current_account(
            FROM users
            WHERE id = $1 AND verified IS TRUE
              AND LOWER(BTRIM(COALESCE(status, 'active'))) = 'active'
-             AND COALESCE(approval_status, 'approved') = 'approved'"#,
+             AND COALESCE(approval_status, 'approved') = 'approved'
+             AND credential_epoch = $2
+             AND ($3::VARCHAR IS NULL OR EXISTS (
+                 SELECT 1 FROM refresh_token_sessions
+                 WHERE user_id = $1 AND session_family = $3
+                   AND revoked_at IS NULL AND expires_at > CURRENT_TIMESTAMP
+             ))"#,
     )
     .bind(&claims.sub)
+    .bind(claims.credential_epoch)
+    .bind(claims.session_family.as_deref())
     .fetch_optional(db)
     .await
     .map_err(|error| {

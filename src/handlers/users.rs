@@ -765,12 +765,15 @@ pub async fn set_guard_password(
     }
 
     let password_hash = utils::hash_password(password).await?;
+    let mut tx = db.begin().await.map_err(|e| {
+        AppError::DatabaseError(format!("Failed to start guard password transaction: {e}"))
+    })?;
     let updated = sqlx::query(
-        "UPDATE users SET password = $1, must_change_password = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+        "UPDATE users SET password = $1, must_change_password = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND LOWER(BTRIM(role)) IN ('guard', 'user')",
     )
     .bind(&password_hash)
     .bind(&id)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to change guard password: {}", e)))?;
 
@@ -782,9 +785,12 @@ pub async fn set_guard_password(
         "UPDATE refresh_token_sessions SET revoked_at = NOW(), last_used_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(&id)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to revoke guard sessions: {}", e)))?;
+    tx.commit().await.map_err(|e| {
+        AppError::DatabaseError(format!("Failed to commit guard password change: {e}"))
+    })?;
 
     Ok(Json(json!({
         "message": "Temporary password set. The guard must choose a new password after signing in.",
@@ -836,17 +842,52 @@ pub async fn change_own_password(
     }
 
     let new_password_hash = utils::hash_password(new_password).await?;
-    sqlx::query(
-        "UPDATE users SET password = $1, must_change_password = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+    let mut tx = db.begin().await.map_err(|e| {
+        AppError::DatabaseError(format!("Failed to start password change transaction: {e}"))
+    })?;
+    let credential_epoch = sqlx::query_scalar::<_, i64>(
+        "UPDATE users SET password = $1, must_change_password = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND password = $3 AND credential_epoch = $4 RETURNING credential_epoch",
     )
     .bind(&new_password_hash)
     .bind(&id)
-    .execute(db.as_ref())
+    .bind(&password_hash)
+    .bind(claims.credential_epoch)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to update password: {}", e)))?;
+    .map_err(|e| AppError::DatabaseError(format!("Failed to update password: {e}")))?
+    .ok_or_else(|| AppError::Conflict("Password changed. Sign in and try again.".to_string()))?;
+
+    sqlx::query(
+        "UPDATE refresh_token_sessions SET revoked_at = NOW(), last_used_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Failed to revoke prior password sessions: {e}")))?;
+
+    let requester = utils::extract_requester(&headers);
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    let (token, refresh_token) = super::auth::issue_new_session(
+        &mut *tx,
+        &claims.sub,
+        &claims.email,
+        &claims.role,
+        claims.legal_consent_accepted,
+        credential_epoch,
+        &requester,
+        user_agent,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to commit password change: {e}")))?;
 
     Ok(Json(json!({
-        "message": "Password changed successfully"
+        "message": "Password changed successfully",
+        "token": token,
+        "refreshToken": refresh_token
     })))
 }
 
