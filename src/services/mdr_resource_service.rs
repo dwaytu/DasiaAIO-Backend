@@ -14,7 +14,17 @@ pub struct MdrResourceExport {
 }
 
 fn csv_cell(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
+    let first_visible = value
+        .trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}')
+        .chars()
+        .next();
+    let needs_text_prefix = matches!(value.chars().next(), Some('\t' | '\r' | '\n'))
+        || matches!(
+            first_visible,
+            Some('=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠')
+        );
+    let prefix = if needs_text_prefix { "'" } else { "" };
+    format!("\"{prefix}{}\"", value.replace('"', "\"\""))
 }
 
 fn append_row(csv: &mut String, values: &[String]) {
@@ -222,5 +232,24 @@ mod tests {
     #[test]
     fn csv_cells_escape_quotes() {
         assert_eq!(csv_cell("Guard, \"Alpha\""), "\"Guard, \"\"Alpha\"\"\"");
+    }
+
+    #[test]
+    fn csv_cells_preserve_spreadsheet_text_literals() {
+        for text in [
+            "  =name",
+            "+639170000000",
+            "-unassigned",
+            "@dispatch",
+            "\tIndented",
+            "\rBreak",
+            "\nBreak",
+            "＝name",
+            "\u{feff}＠dispatch",
+        ] {
+            assert_eq!(csv_cell(text), format!("\"'{text}\""));
+        }
+        assert_eq!(csv_cell("Guard Alpha"), "\"Guard Alpha\"");
+        assert_eq!(csv_cell(""), "\"\"");
     }
 }
