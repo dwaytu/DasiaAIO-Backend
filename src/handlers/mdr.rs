@@ -455,29 +455,25 @@ pub async fn export_current_resources(
         .into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmResourceClear {
+    confirmation: String,
+}
+
 /// DELETE /api/mdr/resources
 pub async fn clear_current_resources(
     State(pool): State<Arc<PgPool>>,
     headers: axum::http::HeaderMap,
+    Json(payload): Json<ConfirmResourceClear>,
 ) -> AppResult<Json<serde_json::Value>> {
     let claims = utils::require_min_role(&headers, "admin")?;
-    let counts = mdr_resource_service::clear_current_resources(pool.as_ref()).await?;
-
-    insert_mdr_audit_event(
-        pool.as_ref(),
-        Some(&claims.sub),
-        "mdr.resources.clear",
-        "mdr_resources",
-        "current",
-        "success",
-        Some("Admin or superadmin cleared all guard, firearm, and vehicle records."),
-        json!({
-            "guards": counts.guards,
-            "firearms": counts.firearms,
-            "vehicles": counts.vehicles,
-        }),
-    )
-    .await;
+    if payload.confirmation != "DELETE MDR RESOURCES" {
+        return Err(AppError::BadRequest(
+            "The MDR resource confirmation did not match".to_string(),
+        ));
+    }
+    let counts = mdr_resource_service::clear_current_resources(pool.as_ref(), &claims.sub).await?;
 
     Ok(Json(json!({
         "status": "cleared",
@@ -558,6 +554,29 @@ pub async fn get_batch_by_id(
     Ok(Json(batch))
 }
 
+fn workbook_review_payload(
+    section: Option<&str>,
+    payload: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if section != Some("resource_workbook") {
+        return None;
+    }
+    let payload = payload?;
+    let resource = payload.get("resourceWorkbook")?;
+    let kind: mdr_workbook_service::ResourceKind =
+        serde_json::from_value(resource.get("kind")?.clone()).ok()?;
+    Some(json!({
+        "resourceWorkbook": {
+            "kind": kind,
+            "name": resource.get("name")?.as_str()?,
+            "detail": resource.get("detail").and_then(serde_json::Value::as_str),
+        },
+        "reference": payload.get("reference").and_then(serde_json::Value::as_str),
+        "previousName": payload.get("previousName").and_then(serde_json::Value::as_str),
+        "previousDetail": payload.get("previousDetail").and_then(serde_json::Value::as_str),
+    }))
+}
+
 /// GET /api/mdr/batches/:id/review
 pub async fn get_batch_review(
     State(pool): State<Arc<PgPool>>,
@@ -573,7 +592,7 @@ pub async fn get_batch_review(
             .await
             .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-    let items = sqlx::query_as::<_, MdrStagingRow>(
+    let mut items = sqlx::query_as::<_, MdrStagingRow>(
         "SELECT * FROM mdr_staging_rows WHERE batch_id = $1 ORDER BY
          CASE WHEN section = 'resource_workbook' AND match_status = 'matched' THEN 0 ELSE 1 END,
          row_number LIMIT $2 OFFSET $3",
@@ -585,12 +604,57 @@ pub async fn get_batch_review(
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
+    for item in &mut items {
+        item.raw_payload =
+            workbook_review_payload(item.section.as_deref(), item.raw_payload.as_ref());
+    }
+
     Ok(Json(json!({
         "total": total,
         "page": page,
         "pageSize": page_size,
         "items": items
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json, workbook_review_payload};
+
+    #[test]
+    fn batch_review_exposes_only_display_fields_from_workbook_payload() {
+        let staged = json!({
+            "resourceWorkbook": {
+                "kind": "vehicles",
+                "id": "fixture-id",
+                "revision": "fixture-revision",
+                "name": "Updated vehicle model",
+                "detail": "Updated manufacturer",
+                "extra": "Unneeded source field"
+            },
+            "reference": "Fixture vehicle reference",
+            "previousName": "Previous vehicle model",
+            "previousDetail": null,
+            "internalNote": "Unneeded source note",
+        });
+        assert_eq!(
+            workbook_review_payload(Some("resource_workbook"), Some(&staged)),
+            Some(json!({
+                "resourceWorkbook": {
+                    "kind": "vehicles",
+                    "name": "Updated vehicle model",
+                    "detail": "Updated manufacturer",
+                },
+                "reference": "Fixture vehicle reference",
+                "previousName": "Previous vehicle model",
+                "previousDetail": null,
+            }))
+        );
+        assert_eq!(
+            workbook_review_payload(Some("main_roster"), Some(&staged)),
+            None
+        );
+    }
 }
 
 /// PATCH /api/mdr/staging/:id/resolve

@@ -819,6 +819,157 @@ async fn superadmin_recovery_revokes_access_and_allows_sign_in(
 }
 
 #[tokio::test]
+async fn sensitive_exports_and_audit_aliases_are_authorized_and_uncached(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let client = Client::new();
+    for role in ["guard", "supervisor", "admin", "superadmin"] {
+        let user = create_fixture_user(&db, role, "fixture-only").await?;
+        let token = build_token(role, &user);
+        for (path, allowed) in [
+            ("/api/mdr/export", matches!(role, "admin" | "superadmin")),
+            (
+                "/api/mdr/resource-workbook/guards",
+                matches!(role, "admin" | "superadmin"),
+            ),
+            ("/api/audit-logs", role == "superadmin"),
+            ("/api/audit/logs/filter", role == "superadmin"),
+        ] {
+            let response = client
+                .get(format!("{base_url}{path}"))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            assert_eq!(
+                response.status(),
+                if allowed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                "{role} {path}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(reqwest::header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store"),
+                "{role} {path}"
+            );
+        }
+        if role == "superadmin" {
+            let response = client
+                .get(format!(
+                    "{base_url}/api/audit/logs?page={}&page_size=100",
+                    i64::MAX
+                ))
+                .bearer_auth(&token)
+                .send()
+                .await?
+                .error_for_status()?;
+            let payload = response_json(response).await;
+            assert_eq!(payload["meta"]["page"], json!(i64::MAX));
+            assert_eq!(payload["meta"]["has_more"], false);
+            assert_eq!(payload["items"], json!([]));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mdr_review_preserves_stored_workbook_and_limits_response(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let admin = create_fixture_user(&db, "admin", "fixture-only").await?;
+    let batch = Uuid::new_v4().to_string();
+    let row = Uuid::new_v4().to_string();
+    let stored = json!({
+        "resourceWorkbook": {
+            "kind": "vehicles", "name": "Updated model", "detail": "Updated manufacturer",
+            "revision": "internal fixture revision", "extra": "unneeded fixture field",
+        },
+        "previousName": "Previous model", "previousDetail": null, "reference": "Fixture 1",
+        "internalNote": "unneeded fixture note",
+    });
+    sqlx::query("INSERT INTO mdr_import_batches (id, filename, report_month, uploaded_by) VALUES ($1, 'fixture.xlsx', '2026-12', $2)")
+        .bind(&batch).bind(&admin).execute(&db).await?;
+    sqlx::query("INSERT INTO mdr_staging_rows (id, batch_id, sheet_name, row_number, section, raw_payload) VALUES ($1, $2, 'Vehicles', 1, 'resource_workbook', $3)")
+        .bind(&row).bind(&batch).bind(&stored).execute(&db).await?;
+    let response = Client::new()
+        .get(format!("{base_url}/api/mdr/batches/{batch}/review"))
+        .bearer_auth(build_token("admin", &admin))
+        .send()
+        .await?
+        .error_for_status()?;
+    let review = response_json(response).await;
+    assert_eq!(
+        review["items"][0]["raw_payload"],
+        json!({
+            "resourceWorkbook": {"kind": "vehicles", "name": "Updated model", "detail": "Updated manufacturer"},
+            "previousName": "Previous model", "previousDetail": null, "reference": "Fixture 1"
+        })
+    );
+    let after: Value = sqlx::query_scalar("SELECT raw_payload FROM mdr_staging_rows WHERE id = $1")
+        .bind(&row)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(after, stored);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mdr_clear_requires_permission_and_explicit_confirmation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let guard = create_fixture_user(&db, "guard", "fixture-only").await?;
+    let admin = create_fixture_user(&db, "admin", "fixture-only").await?;
+    let client = Client::new();
+    let endpoint = format!("{base_url}/api/mdr/resources");
+    let admin_token = build_token("admin", &admin);
+
+    let missing_confirmation = client
+        .delete(&endpoint)
+        .bearer_auth(&admin_token)
+        .send()
+        .await?;
+    assert_eq!(
+        missing_confirmation.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let wrong_confirmation = client
+        .delete(&endpoint)
+        .bearer_auth(&admin_token)
+        .json(&json!({"confirmation": "incomplete"}))
+        .send()
+        .await?;
+    assert_eq!(wrong_confirmation.status(), StatusCode::BAD_REQUEST);
+    let unauthorized = client
+        .delete(&endpoint)
+        .bearer_auth(build_token("guard", &guard))
+        .json(&json!({"confirmation": "DELETE MDR RESOURCES"}))
+        .send()
+        .await?;
+    assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+    let guard_exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+            .bind(&guard)
+            .fetch_one(&db)
+            .await?;
+    assert!(guard_exists);
+    Ok(())
+}
+
+#[tokio::test]
 async fn audit_activity_window_uses_database_wall_clock() -> Result<(), Box<dyn std::error::Error>>
 {
     if !integration_enabled() {

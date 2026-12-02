@@ -20,7 +20,7 @@ pub fn resolve_pagination(
     let page = query.page.unwrap_or(1).max(1);
     let requested_size = query.page_size.unwrap_or(default_size).max(1);
     let page_size = requested_size.min(max_size.max(1));
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     (page, page_size, offset)
 }
 

@@ -28,6 +28,7 @@ fn content_security_policy() -> HeaderValue {
 }
 
 pub async fn apply_security_headers(request: Request<Body>, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
 
@@ -44,6 +45,10 @@ pub async fn apply_security_headers(request: Request<Body>, next: Next) -> Respo
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::CONTENT_SECURITY_POLICY, content_security_policy());
+
+    if is_api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 
     if is_production_env() {
         headers.insert(

@@ -1,6 +1,9 @@
 use sqlx::{PgPool, Row};
 
-use crate::error::{AppError, AppResult};
+use crate::{
+    error::{AppError, AppResult},
+    utils,
+};
 
 pub struct MdrResourceCounts {
     pub guards: u64,
@@ -177,7 +180,10 @@ pub async fn export_current_resources(pool: &PgPool) -> AppResult<MdrResourceExp
     })
 }
 
-pub async fn clear_current_resources(pool: &PgPool) -> AppResult<MdrResourceCounts> {
+pub async fn clear_current_resources(
+    pool: &PgPool,
+    actor_user_id: &str,
+) -> AppResult<MdrResourceCounts> {
     let mut transaction = pool.begin().await.map_err(|error| {
         AppError::DatabaseError(format!("Failed to start MDR clear transaction: {error}"))
     })?;
@@ -214,6 +220,21 @@ pub async fn clear_current_resources(pool: &PgPool) -> AppResult<MdrResourceCoun
         .map_err(|error| AppError::DatabaseError(format!("Failed to delete guards: {error}")))?
         .rows_affected();
 
+    sqlx::query(
+        r#"INSERT INTO audit_logs
+           (id, actor_user_id, action_key, entity_type, entity_id, result, reason, metadata)
+           VALUES ($1, $2, 'mdr.resources.clear', 'mdr_resources', 'current', 'success',
+                   'Admin or superadmin cleared all guard, firearm, and vehicle records.', $3)"#,
+    )
+    .bind(utils::generate_id())
+    .bind(actor_user_id)
+    .bind(serde_json::json!({ "guards": guards, "firearms": firearms, "vehicles": vehicles }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| {
+        AppError::DatabaseError(format!("Failed to audit MDR resource clear: {error}"))
+    })?;
+
     transaction.commit().await.map_err(|error| {
         AppError::DatabaseError(format!("Failed to commit MDR clear transaction: {error}"))
     })?;
@@ -227,7 +248,68 @@ pub async fn clear_current_resources(pool: &PgPool) -> AppResult<MdrResourceCoun
 
 #[cfg(test)]
 mod tests {
-    use super::csv_cell;
+    use super::{clear_current_resources, csv_cell};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn clear_commits_only_with_its_audit_event(pool: PgPool) -> sqlx::Result<()> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT NOT NULL);
+            CREATE TABLE equipment (assigned_to_guard_id TEXT, updated_at TIMESTAMPTZ);
+            CREATE TABLE guard_status_transitions (recorded_by TEXT);
+            CREATE TABLE firearms (id TEXT);
+            CREATE TABLE armored_cars (id TEXT);
+            CREATE TABLE audit_logs (
+                id TEXT PRIMARY KEY, actor_user_id TEXT CHECK (actor_user_id <> 'failed-write'),
+                action_key TEXT, entity_type TEXT, entity_id TEXT, result TEXT, reason TEXT,
+                metadata JSONB, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO users VALUES ('fictional-guard', 'guard'), ('fictional-admin', 'admin');
+            INSERT INTO equipment(assigned_to_guard_id) VALUES ('fictional-guard');
+            INSERT INTO guard_status_transitions VALUES ('fictional-guard');
+            INSERT INTO audit_logs(id, action_key) VALUES ('original-fixture-event', 'fixture');
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        assert!(clear_current_resources(&pool, "failed-write")
+            .await
+            .is_err());
+        let guard_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'guard'")
+                .fetch_one(&pool)
+                .await?;
+        let assignment: Option<String> =
+            sqlx::query_scalar("SELECT assigned_to_guard_id FROM equipment")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(guard_count, 1);
+        assert_eq!(assignment.as_deref(), Some("fictional-guard"));
+
+        let counts = clear_current_resources(&pool, "fictional-admin")
+            .await
+            .expect("authorized fixture clear and audit must commit together");
+        assert_eq!(counts.guards, 1);
+        let (actor, cleared_guards, has_timestamp): (String, i64, bool) = sqlx::query_as(
+            "SELECT actor_user_id, (metadata->>'guards')::BIGINT, created_at IS NOT NULL FROM audit_logs WHERE action_key = 'mdr.resources.clear'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            (actor.as_str(), cleared_guards, has_timestamp),
+            ("fictional-admin", 1, true)
+        );
+        let original_event: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE id = 'original-fixture-event')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(original_event);
+        Ok(())
+    }
 
     #[test]
     fn csv_cells_escape_quotes() {

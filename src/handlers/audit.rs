@@ -81,9 +81,14 @@ pub async fn get_audit_logs(
 ) -> AppResult<Json<AuditLogListResponse>> {
     utils::require_min_role(&headers, "superadmin")?;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let page_size = params.page_size.unwrap_or(25).clamp(1, 100);
-    let offset = (page - 1) * page_size;
+    let (page, page_size, offset) = utils::resolve_pagination(
+        utils::PaginationQuery {
+            page: params.page,
+            page_size: params.page_size,
+        },
+        25,
+        100,
+    );
     let filter_window = AuditFilterWindow {
         from: parse_optional_rfc3339(params.from.as_deref(), "from")?,
         to: parse_optional_rfc3339(params.to.as_deref(), "to")?,
@@ -140,7 +145,7 @@ pub async fn get_audit_logs(
         total,
         page,
         page_size,
-        has_more: offset + (items.len() as i64) < total,
+        has_more: offset.saturating_add(items.len() as i64) < total,
     };
 
     Ok(Json(AuditLogListResponse { items, meta }))
