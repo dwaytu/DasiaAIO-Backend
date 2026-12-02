@@ -786,8 +786,8 @@ async fn tracking_points_for_guard_entity_require_server_location_consent(
 }
 
 #[tokio::test]
-async fn tracking_points_accept_admin_own_user_location(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn tracking_points_accept_admin_own_user_location() -> Result<(), Box<dyn std::error::Error>>
+{
     let Some((base_url, client, pool)) = setup_context().await? else {
         return Ok(());
     };
