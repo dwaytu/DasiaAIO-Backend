@@ -517,6 +517,16 @@ async fn invalid_credentials_do_not_reveal_approval_state() -> Result<(), Box<dy
         .await?;
     assert_eq!(pending.status(), StatusCode::FORBIDDEN);
 
+    let (events, entries_with_sensitive_metadata) = sqlx::query_as::<_, (i64, i64)>(
+        r#"SELECT COUNT(*), COUNT(*) FILTER (WHERE metadata ? 'identifier' OR metadata ? 'error')
+           FROM audit_logs WHERE actor_user_id = $1 AND action_key = 'AUTH_LOGIN_ATTEMPT'"#,
+    )
+    .bind(&user_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(events, 2);
+    assert_eq!(entries_with_sensitive_metadata, 0);
+
     Ok(())
 }
 

@@ -388,7 +388,8 @@ async fn log_security_event(
     .execute(db)
     .await
     {
-        tracing::error!(error = %err, action_key = %action_key, "failed to persist auth security event");
+        let sql_state = err.as_database_error().and_then(|failure| failure.code());
+        tracing::error!(sql_state = ?sql_state, action_key = %action_key, "failed to persist auth security event");
     }
 }
 
@@ -553,7 +554,7 @@ pub async fn login(
             "Login blocked due to repeated failed attempts",
             &requester,
             user_agent.as_deref(),
-            json!({ "identifier": identifier, "retryAfterSeconds": remaining, "scope": "user" }),
+            json!({ "retryAfterSeconds": remaining, "scope": "user" }),
         )
         .await;
         return Err(AppError::RateLimited(format!(
@@ -571,7 +572,7 @@ pub async fn login(
             "Login blocked due to repeated failed attempts",
             &requester,
             user_agent.as_deref(),
-            json!({ "identifier": identifier, "retryAfterSeconds": remaining, "scope": "ip" }),
+            json!({ "retryAfterSeconds": remaining, "scope": "ip" }),
         )
         .await;
         return Err(AppError::RateLimited(format!(
@@ -619,7 +620,7 @@ pub async fn login(
             "Invalid credentials",
             &requester,
             user_agent.as_deref(),
-            json!({ "identifier": identifier, "userLocked": user_locked, "ipLocked": ip_locked }),
+            json!({ "userLocked": user_locked, "ipLocked": ip_locked }),
         )
         .await;
 
@@ -664,7 +665,7 @@ pub async fn login(
             "Email not verified",
             &requester,
             user_agent.as_deref(),
-            json!({ "identifier": identifier }),
+            json!({}),
         )
         .await;
         return Err(AppError::BadRequest(
@@ -684,7 +685,7 @@ pub async fn login(
             "Account pending approval",
             &requester,
             user_agent.as_deref(),
-            json!({ "identifier": identifier }),
+            json!({}),
         )
         .await;
         return Err(AppError::Forbidden(
@@ -748,7 +749,7 @@ pub async fn login(
         "Login successful",
         &requester,
         user_agent.as_deref(),
-        json!({ "identifier": identifier }),
+        json!({}),
     )
     .await;
 
@@ -811,12 +812,6 @@ pub async fn refresh_token(
                 "User is not active for token refresh"
             };
 
-            let metadata = if matches!(err, AppError::DatabaseError(_)) {
-                json!({ "jti": claims.jti, "error": err.to_string() })
-            } else {
-                json!({ "jti": claims.jti })
-            };
-
             log_security_event(
                 db.as_ref(),
                 Some(&claims.sub),
@@ -825,7 +820,7 @@ pub async fn refresh_token(
                 reason,
                 &requester,
                 user_agent.as_deref(),
-                metadata,
+                json!({ "jti": claims.jti }),
             )
             .await;
 
