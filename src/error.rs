@@ -43,11 +43,11 @@ impl std::error::Error for AppError {}
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, error_message, log_message) = match self {
-            AppError::DatabaseError(msg) => (
+            AppError::DatabaseError(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "database_error",
                 "Internal server error".to_string(),
-                Some(msg),
+                None,
             ),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg, None),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg, None),
@@ -71,7 +71,10 @@ impl IntoResponse for AppError {
             }
         };
 
-        if let Some(msg) = log_message {
+        if code == "database_error" {
+            // Database error detail can include query values and record contents.
+            tracing::error!(code, status = status.as_u16(), "request failed");
+        } else if let Some(msg) = log_message {
             tracing::error!(code, status = status.as_u16(), error = %msg, "request failed");
         }
 

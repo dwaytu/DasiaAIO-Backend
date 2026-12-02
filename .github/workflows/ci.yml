@@ -19,18 +19,32 @@ concurrency:
 jobs:
   build-and-health-check:
     runs-on: ubuntu-latest
+    env:
+      SENTINEL_POSTGRES_DB: sentinel_ci_fixture
+      CAPSTONE_REFERENCE_CLOCK_MODE: presentation
+      CAPSTONE_REFERENCE_DATE: '2035-01-01T00:00:00Z'
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Build and start services
-        run: docker compose up -d --build
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(openssl rand -hex 32)"
+          admin_code="$(openssl rand -hex 24)"
+          echo "::add-mask::$jwt_secret"
+          echo "::add-mask::$admin_code"
+          printf 'JWT_SECRET=%s\nADMIN_CODE=%s\n' "$jwt_secret" "$admin_code" >> "$GITHUB_ENV"
+          JWT_SECRET="$jwt_secret" ADMIN_CODE="$admin_code" docker compose up -d --build
 
       - name: Wait for health endpoint
         run: |
           set -e
           for i in {1..60}; do
-            if curl -fsS "http://localhost:5000/api/health" >/dev/null; then
+            if curl -fsS "http://127.0.0.1:5000/api/health" | jq -e '.services.database == "up"' >/dev/null; then
               echo "Backend health endpoint is reachable"
               exit 0
             fi
@@ -39,6 +53,34 @@ jobs:
           echo "Backend health endpoint did not become ready in time"
           docker compose logs backend
           exit 1
+
+      - name: Verify authentication, audit, and tracking contracts
+        env:
+          RUN_INTEGRATION_TESTS: 'true'
+          INTEGRATION_BASE_URL: http://127.0.0.1:5000
+          INTEGRATION_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sentinel_ci_fixture
+        run: cargo test --locked --test tracking_audit_integration --test tracking_release_blocker_integration -- --test-threads=1
+
+      - name: Check backend runtime packages for fixable severe advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          archive=trivy_0.77.0_Linux-64bit.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/$archive" \
+            --output "$work/$archive"
+          (
+            cd "$work"
+            printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 "$archive" \
+              | sha256sum --check --status
+            tar -xzf "$archive" trivy
+          )
+          image="$(docker compose images --quiet backend)"
+          test -n "$image"
+          "$work/trivy" image --image-src docker --scanners vuln --ignore-unfixed \
+            --severity HIGH,CRITICAL --exit-code 1 --no-progress --timeout 8m "$image"
 
       - name: Tear down services
         if: always()

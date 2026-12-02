@@ -786,7 +786,7 @@ async fn tracking_points_for_guard_entity_require_server_location_consent(
 }
 
 #[tokio::test]
-async fn tracking_points_reject_admin_guard_user_producer_writes(
+async fn tracking_points_accept_admin_own_user_location(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some((base_url, client, pool)) = setup_context().await? else {
         return Ok(());
@@ -814,10 +814,9 @@ async fn tracking_points_reject_admin_guard_user_producer_writes(
     let status = response.status();
     let body = response_json(response).await;
 
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "expected admin guard/user producer write to be rejected, body: {}",
+    assert!(
+        status.is_success(),
+        "expected admin's own tracking point to be accepted, body: {}",
         body
     );
 

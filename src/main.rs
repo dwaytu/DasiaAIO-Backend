@@ -224,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Build router
-    let app = Router::new()
+    let bootstrap_routes = Router::new()
         // Auth routes
         .route(
             "/api/login",
@@ -347,6 +347,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 middleware::rate_limit::auth_rate_limit,
             )),
         )
+        .route("/api/health", get(handlers::health::health_check))
+        .route("/api/health/system", get(handlers::health::system_health))
+        .route("/api/system/version", get(handlers::system::system_version))
+        // The WebSocket verifies its access token from the negotiated request protocol.
+        .route("/api/tracking/ws", get(handlers::tracking::tracking_ws));
+
+    let app = Router::new()
         .route(
             "/api/legal/consent",
             post(handlers::legal::record_consent_acceptance).route_layer(axum_middleware::from_fn(
@@ -1719,7 +1726,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     middleware::audit::audit_write_requests,
                 )),
         )
-        .route("/api/tracking/ws", get(handlers::tracking::tracking_ws))
         .route(
             "/api/tracking/client-sites",
             get(handlers::tracking::get_client_sites).route_layer(axum_middleware::from_fn(
@@ -2049,13 +2055,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 middleware::authz::require_authenticated,
             )),
         )
-        // Health check
-        .route("/api/health", get(handlers::health::health_check))
-        .route("/api/health/system", get(handlers::health::system_health))
-        .route("/api/system/version", get(handlers::system::system_version))
         .merge(handlers::post_checks::router())
         .merge(handlers::shift_relief::router())
         .merge(handlers::attendance_review::router())
+        .route_layer(axum_middleware::from_fn_with_state(
+            db.clone(),
+            middleware::presence::touch_last_seen,
+        ))
+        .route_layer(axum_middleware::from_fn_with_state(
+            db.clone(),
+            middleware::authz::require_current_account,
+        ))
+        .merge(bootstrap_routes)
         .layer(axum_middleware::from_fn_with_state(
             api_rate_limiter.clone(),
             middleware::rate_limit::api_rate_limit,
@@ -2067,10 +2078,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(axum_middleware::from_fn_with_state(
             db.clone(),
             middleware::audit::audit_authz_failures,
-        ))
-        .layer(axum_middleware::from_fn_with_state(
-            db.clone(),
-            middleware::presence::touch_last_seen,
         ))
         .layer(DefaultBodyLimit::max(1024 * 1024)) // 1MB limit
         .layer(axum_middleware::from_fn(

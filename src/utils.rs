@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,12 +25,16 @@ pub fn resolve_pagination(
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TokenClaims {
     pub sub: String, // user_id
     pub email: String,
     pub role: String,
     #[serde(default)]
     pub legal_consent_accepted: bool,
+    // Existing access tokens predate the purpose claim. Refresh tokens always carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_type: Option<String>,
     pub exp: i64, // expiration time
     pub iat: i64, // issued at time
 }
@@ -80,6 +84,7 @@ pub fn generate_access_token(
         email: email.to_string(),
         role: role.to_string(),
         legal_consent_accepted,
+        token_type: Some("access".to_string()),
         exp: (Utc::now() + Duration::hours(expiry_hours)).timestamp(),
         iat: Utc::now().timestamp(),
     };
@@ -124,16 +129,27 @@ pub fn generate_refresh_token(
     .map_err(|e| AppError::InternalServerError(format!("Failed to generate refresh token: {}", e)))
 }
 
+fn token_validation() -> Validation {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.leeway = 0;
+    validation
+}
+
 pub fn verify_token(token: &str) -> AppResult<TokenClaims> {
     let secret = jwt_secret()?;
 
     let mut claims = decode::<TokenClaims>(
         token,
         &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::default(),
+        &token_validation(),
     )
     .map(|data| data.claims)
-    .map_err(|e| AppError::Unauthorized(format!("Invalid or expired token: {}", e)))?;
+    .map_err(|_| AppError::Unauthorized("Invalid or expired access token".to_string()))?;
+    if !matches!(claims.token_type.as_deref(), None | Some("access")) {
+        return Err(AppError::Unauthorized(
+            "Invalid access token type".to_string(),
+        ));
+    }
 
     claims.role = normalize_authenticated_role(&claims.role)?;
 
@@ -146,10 +162,10 @@ pub fn verify_refresh_token(token: &str) -> AppResult<RefreshTokenClaims> {
     let mut claims = decode::<RefreshTokenClaims>(
         token,
         &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::default(),
+        &token_validation(),
     )
     .map(|data| data.claims)
-    .map_err(|e| AppError::Unauthorized(format!("Invalid or expired refresh token: {}", e)))?;
+    .map_err(|_| AppError::Unauthorized("Invalid or expired refresh token".to_string()))?;
 
     if claims.token_type != "refresh" {
         return Err(AppError::Unauthorized(
@@ -542,6 +558,10 @@ mod tests {
     }
 
     fn issue_access_token_with_role(role: &str) -> String {
+        issue_access_token(role, Duration::hours(2))
+    }
+
+    fn issue_access_token(role: &str, lifetime: Duration) -> String {
         set_test_jwt_secret();
         let now = Utc::now();
         let claims = TokenClaims {
@@ -549,7 +569,8 @@ mod tests {
             email: "test@example.com".to_string(),
             role: role.to_string(),
             legal_consent_accepted: true,
-            exp: (now + Duration::hours(2)).timestamp(),
+            token_type: None,
+            exp: (now + lifetime).timestamp(),
             iat: now.timestamp(),
         };
 
@@ -608,6 +629,35 @@ mod tests {
             }
             other => panic!("expected unauthorized error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn access_and_refresh_tokens_are_accepted_only_for_their_own_purpose() {
+        set_test_jwt_secret();
+        let access =
+            super::generate_access_token("test-user-id", "test@example.com", "guard", true)
+                .expect("access token issuance should succeed");
+        let refresh = issue_refresh_token_with_role("guard");
+
+        assert!(verify_token(&access).is_ok());
+        assert!(verify_refresh_token(&refresh).is_ok());
+        assert!(matches!(
+            verify_token(&refresh),
+            Err(AppError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            verify_refresh_token(&access),
+            Err(AppError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn recently_expired_access_token_is_rejected() {
+        let expired = issue_access_token("guard", Duration::seconds(-5));
+        assert!(matches!(
+            verify_token(&expired),
+            Err(AppError::Unauthorized(_))
+        ));
     }
 
     #[test]

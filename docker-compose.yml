@@ -5,9 +5,9 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: guard_firearm_system
+      POSTGRES_DB: ${SENTINEL_POSTGRES_DB:-guard_firearm_system}
     ports:
-      - "5432:5432"
+      - "${SENTINEL_POSTGRES_BIND_ADDRESS:-127.0.0.1}:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -24,13 +24,15 @@ services:
       dockerfile: Dockerfile
     container_name: guard-firearm-backend
     ports:
-      - "5000:5000"
+      - "${SENTINEL_API_BIND_ADDRESS:-127.0.0.1}:5000:5000"
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/guard_firearm_system
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/${SENTINEL_POSTGRES_DB:-guard_firearm_system}
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 5000
-      ADMIN_CODE: 654321
-      JWT_SECRET: local-dev-jwt-secret-change-me-32chars
+      CAPSTONE_REFERENCE_CLOCK_MODE: ${CAPSTONE_REFERENCE_CLOCK_MODE:-}
+      CAPSTONE_REFERENCE_DATE: ${CAPSTONE_REFERENCE_DATE:-}
+      ADMIN_CODE: ${ADMIN_CODE:?Set ADMIN_CODE in the backend local environment}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in the backend local environment}
       GMAIL_USER: ${GMAIL_USER}
       GMAIL_PASSWORD: ${GMAIL_PASSWORD}
       RUST_LOG: info

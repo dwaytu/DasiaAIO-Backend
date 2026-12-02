@@ -27,6 +27,7 @@ RUN cargo build --release --locked --bin server --bin capstone-dataset
 FROM debian:bookworm-slim
 
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends ca-certificates && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*

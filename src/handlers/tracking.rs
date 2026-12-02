@@ -13,11 +13,13 @@ use sqlx::{PgPool, Row};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 use crate::{
     error::{AppError, AppResult},
     handlers::guard_replacement,
+    middleware::authz,
     utils,
 };
 
@@ -1620,10 +1622,18 @@ async fn fetch_map_snapshot(
 
 async fn send_ws_snapshot(
     socket: &mut WebSocket,
-    db: Arc<PgPool>,
-    claims: utils::TokenClaims,
+    db: &PgPool,
+    claims: &utils::TokenClaims,
 ) -> Result<(), ()> {
-    let snapshot = match fetch_map_snapshot(db.as_ref(), &claims).await {
+    if claims.exp <= Utc::now().timestamp()
+        || authz::validate_current_account(db, "/api/tracking/ws", claims)
+            .await
+            .is_err()
+    {
+        return Err(());
+    }
+
+    let snapshot = match fetch_map_snapshot(db, claims).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(
@@ -1637,6 +1647,10 @@ async fn send_ws_snapshot(
     };
 
     let payload = json!({ "type": "snapshot", "data": snapshot }).to_string();
+
+    if claims.exp <= Utc::now().timestamp() {
+        return Err(());
+    }
 
     if let Err(error) = socket.send(Message::Text(payload)).await {
         tracing::debug!(
@@ -1654,7 +1668,7 @@ async fn handle_tracking_ws(mut socket: WebSocket, db: Arc<PgPool>, claims: util
     let active_connections = active_ws_connections().fetch_add(1, Ordering::Relaxed) + 1;
     tracing::info!(user_id = %claims.sub, role = %claims.role, active_connections, "Tracking websocket connected");
 
-    if send_ws_snapshot(&mut socket, db.clone(), claims.clone())
+    if send_ws_snapshot(&mut socket, db.as_ref(), &claims)
         .await
         .is_err()
     {
@@ -1667,9 +1681,13 @@ async fn handle_tracking_ws(mut socket: WebSocket, db: Arc<PgPool>, claims: util
     }
 
     let mut rx = tracking_bus().subscribe();
+    let remaining_seconds = claims.exp.saturating_sub(Utc::now().timestamp()).max(0) as u64;
+    let expiry = tokio::time::sleep(Duration::from_secs(remaining_seconds));
+    tokio::pin!(expiry);
 
     loop {
         tokio::select! {
+            _ = &mut expiry => break,
             recv_result = socket.recv() => {
                 match recv_result {
                     Some(Ok(Message::Close(_))) | None => {
@@ -1692,7 +1710,7 @@ async fn handle_tracking_ws(mut socket: WebSocket, db: Arc<PgPool>, claims: util
             bus_result = rx.recv() => {
                 match bus_result {
                     Ok(_) => {
-                        if send_ws_snapshot(&mut socket, db.clone(), claims.clone()).await.is_err() {
+                        if send_ws_snapshot(&mut socket, db.as_ref(), &claims).await.is_err() {
                             tracing::debug!(user_id = %claims.sub, "Tracking websocket snapshot push failed");
                             break;
                         }
@@ -3129,15 +3147,10 @@ pub async fn tracking_ws(
         }
     };
 
-    if !claims.legal_consent_accepted {
-        tracing::warn!(user_id = %claims.sub, "Rejected tracking websocket upgrade due to missing legal consent");
-        return Err(AppError::Forbidden(
-            "Legal consent required. Please accept Terms of Agreement to continue.".to_string(),
-        ));
-    }
+    authz::validate_current_account(db.as_ref(), "/api/tracking/ws", &claims).await?;
 
     let role = utils::normalize_role(&claims.role);
-    if !crate::middleware::authz::has_tracking_access_role(&role) {
+    if !authz::has_tracking_access_role(&role) {
         tracing::warn!(
             user_id = %claims.sub,
             role = %role,

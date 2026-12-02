@@ -13,6 +13,11 @@ use crate::{
     utils::{self, verify_password},
 };
 
+// Deliberately unusable bcrypt hash. It keeps unknown-account login attempts on
+// the same password-verification path as known accounts.
+const UNKNOWN_ACCOUNT_PASSWORD_HASH: &str =
+    "$2b$12$04YiGow1Ofmm.PqKxS2voel8QnLu7pq0BJ.gIwsCtH3/mbqK4e31G";
+
 fn login_attempt_threshold() -> u32 {
     std::env::var("LOGIN_MAX_FAILED_ATTEMPTS")
         .ok()
@@ -94,7 +99,8 @@ async fn load_refresh_token_context(db: &PgPool, user_id: &str) -> AppResult<Ref
     let user = sqlx::query(
         r#"SELECT email, role, verified, COALESCE(approval_status, 'approved') AS approval_status, consent_accepted_at
            FROM users
-           WHERE id = $1"#,
+           WHERE id = $1
+             AND LOWER(BTRIM(COALESCE(status, 'active'))) = 'active'"#,
     )
     .bind(user_id)
     .fetch_optional(db)
@@ -576,7 +582,7 @@ pub async fn login(
 
     // Find user by email, username, or phone
     let user = sqlx::query(
-        r#"SELECT id, email, username, password, role, full_name, phone_number, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, must_change_password, COALESCE(approval_status, 'approved') AS approval_status, consent_accepted_at, consent_version, created_at, updated_at FROM users
+        r#"SELECT id, email, username, password, role, full_name, phone_number, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, must_change_password, COALESCE(approval_status, 'approved') AS approval_status, LOWER(BTRIM(COALESCE(status, 'active'))) = 'active' AS account_active, consent_accepted_at, consent_version, created_at, updated_at FROM users
            WHERE email = $1 OR username = $1 OR phone_number = $1"#
     )
     .bind(identifier)
@@ -584,12 +590,30 @@ pub async fn login(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
-    let Some(user) = user else {
+    let password_hash = user
+        .as_ref()
+        .map(|row| row.try_get::<String, _>("password"))
+        .transpose()
+        .map_err(|e| AppError::DatabaseError(format!("Failed to parse password hash: {}", e)))?;
+    let actor_user_id = user
+        .as_ref()
+        .map(|row| row.try_get::<String, _>("id"))
+        .transpose()
+        .map_err(|e| AppError::DatabaseError(format!("Failed to parse user id: {}", e)))?;
+    let password_valid = verify_password(
+        password,
+        password_hash
+            .as_deref()
+            .unwrap_or(UNKNOWN_ACCOUNT_PASSWORD_HASH),
+    )
+    .await?;
+
+    let Some(user) = user.filter(|_| password_valid) else {
         let user_locked = register_login_failure(db.as_ref(), &user_key).await?;
         let ip_locked = register_login_failure(db.as_ref(), &ip_key).await?;
         log_security_event(
             db.as_ref(),
-            None,
+            actor_user_id.as_deref(),
             "AUTH_LOGIN_ATTEMPT",
             "failed",
             "Invalid credentials",
@@ -608,11 +632,28 @@ pub async fn login(
         return Err(AppError::BadRequest("Invalid credentials".to_string()));
     };
 
-    let id: String = user
-        .try_get("id")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse user id: {}", e)))?;
+    let id = actor_user_id.ok_or_else(|| {
+        AppError::DatabaseError("Login account is missing its identifier".to_string())
+    })?;
 
-    // Check if user is verified
+    // Account state is disclosed only after proving knowledge of the password.
+    if !user.try_get::<bool, _>("account_active").unwrap_or(false) {
+        log_security_event(
+            db.as_ref(),
+            Some(&id),
+            "AUTH_LOGIN_ATTEMPT",
+            "failed",
+            "Account inactive",
+            &requester,
+            user_agent.as_deref(),
+            json!({}),
+        )
+        .await;
+        return Err(AppError::Forbidden(
+            "Your account is unavailable".to_string(),
+        ));
+    }
+
     let verified: bool = user.try_get("verified").unwrap_or(false);
     if !verified {
         log_security_event(
@@ -649,35 +690,6 @@ pub async fn login(
         return Err(AppError::Forbidden(
             "Your account is pending approval".to_string(),
         ));
-    }
-
-    // Verify password
-    let password_hash: String = user
-        .try_get("password")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse password hash: {}", e)))?;
-    let password_valid = verify_password(password, &password_hash).await?;
-    if !password_valid {
-        let user_locked = register_login_failure(db.as_ref(), &user_key).await?;
-        let ip_locked = register_login_failure(db.as_ref(), &ip_key).await?;
-        log_security_event(
-            db.as_ref(),
-            Some(&id),
-            "AUTH_LOGIN_ATTEMPT",
-            "failed",
-            "Invalid credentials",
-            &requester,
-            user_agent.as_deref(),
-            json!({ "identifier": identifier, "userLocked": user_locked, "ipLocked": ip_locked }),
-        )
-        .await;
-
-        if user_locked || ip_locked {
-            return Err(AppError::RateLimited(
-                "Too many failed login attempts. Please wait before retrying.".to_string(),
-            ));
-        }
-
-        return Err(AppError::BadRequest("Invalid credentials".to_string()));
     }
 
     let email: String = user

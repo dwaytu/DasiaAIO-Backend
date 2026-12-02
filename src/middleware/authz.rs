@@ -1,4 +1,6 @@
-use axum::{body::Body, http::Request, middleware::Next, response::Response};
+use axum::{body::Body, extract::State, http::Request, middleware::Next, response::Response};
+use sqlx::PgPool;
+use std::sync::Arc;
 
 use crate::{error::AppError, utils};
 
@@ -28,6 +30,53 @@ fn enforce_legal_consent(path: &str, claims: &utils::TokenClaims) -> Result<(), 
     Err(AppError::Forbidden(
         "Legal consent required. Please accept Terms of Agreement to continue.".to_string(),
     ))
+}
+
+pub async fn validate_current_account(
+    db: &PgPool,
+    path: &str,
+    claims: &utils::TokenClaims,
+) -> Result<(), AppError> {
+    let account = sqlx::query_as::<_, (String, bool)>(
+        r#"SELECT role, consent_accepted_at IS NOT NULL
+           FROM users
+           WHERE id = $1 AND verified IS TRUE
+             AND LOWER(BTRIM(COALESCE(status, 'active'))) = 'active'
+             AND COALESCE(approval_status, 'approved') = 'approved'"#,
+    )
+    .bind(&claims.sub)
+    .fetch_optional(db)
+    .await
+    .map_err(|error| {
+        AppError::DatabaseError(format!("Failed to validate access account: {error}"))
+    })?;
+
+    let (role, consent_accepted) = account.ok_or_else(|| {
+        AppError::Unauthorized("Account is no longer available for this session".to_string())
+    })?;
+    if utils::normalize_authenticated_role(&role)? != claims.role {
+        return Err(AppError::Unauthorized(
+            "Account permissions changed. Refresh the session to continue.".to_string(),
+        ));
+    }
+
+    if !consent_accepted && !is_legal_bootstrap_path(path) {
+        return Err(AppError::Forbidden(
+            "Legal consent required. Please accept Terms of Agreement to continue.".to_string(),
+        ));
+    }
+    enforce_legal_consent(path, claims)
+}
+
+pub async fn require_current_account(
+    State(db): State<Arc<PgPool>>,
+    req: Request<Body>,
+    next: Next,
+) -> Result<Response, AppError> {
+    let token = utils::extract_bearer_token(req.headers())?;
+    let claims = utils::verify_token(&token)?;
+    validate_current_account(db.as_ref(), req.uri().path(), &claims).await?;
+    Ok(next.run(req).await)
 }
 
 async fn authorize_permission(
