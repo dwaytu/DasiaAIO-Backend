@@ -21,6 +21,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Rust source for semantic analysis
+        run: rustup component add rust-src
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
@@ -38,6 +41,7 @@ jobs:
       - name: Check severity totals
         env:
           SARIF_DIR: ${{ steps.analyze.outputs.sarif-output }}
+          CODEQL_LANGUAGE: rust
         run: |
           python3 - <<'PY'
           import json
@@ -55,6 +59,18 @@ jobs:
           for report in reports:
               for run in json.loads(report.read_text(encoding="utf-8"))["runs"]:
                   analyzed = True
+                  if os.environ.get("CODEQL_LANGUAGE") == "rust":
+                      metrics = run.get("properties", {}).get("metricResults", [])
+                      clean_files = next((
+                          metric["value"] for metric in metrics
+                          if metric.get("ruleId") == "rust/summary/number-of-successfully-extracted-files"
+                      ), 0)
+                      call_coverage = next((
+                          metric["value"] for metric in metrics
+                          if metric.get("message", {}).get("text") == "Percentage of calls with call target"
+                      ), 0)
+                      if clean_files < 1 or call_coverage < 50:
+                          raise SystemExit("Rust extraction coverage is too low for a security verdict.")
                   tool = run["tool"]
                   rules = {
                       rule["id"]: rule.get("properties", {})
