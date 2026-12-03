@@ -70,6 +70,154 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn merit_evaluations_require_matching_assignments_and_protect_guard_history(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let supervisor_token = build_token("supervisor", &supervisor);
+
+    let vehicle = Uuid::new_v4().to_string();
+    let vehicle_label = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO armored_cars (id, license_plate, plate_number, vin, model, manufacturer, capacity_kg) VALUES ($1, $2, $2, $2, 'Fixture', 'Fixture', 1000)",
+    )
+    .bind(&vehicle)
+    .bind(&vehicle_label[..16])
+    .execute(&db)
+    .await?;
+    let assigned_mission = Uuid::new_v4().to_string();
+    let unrelated_mission = Uuid::new_v4().to_string();
+    let driven_mission = Uuid::new_v4().to_string();
+    for (mission, driver) in [
+        (&assigned_mission, &supervisor),
+        (&unrelated_mission, &other),
+        (&driven_mission, &owner),
+    ] {
+        sqlx::query(
+            "INSERT INTO trips (id, car_id, driver_id, start_time, status) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, 'completed')",
+        )
+        .bind(mission)
+        .bind(&vehicle)
+        .bind(driver)
+        .execute(&db)
+        .await?;
+    }
+    let owner_shift = Uuid::new_v4().to_string();
+    let other_shift = Uuid::new_v4().to_string();
+    for (id, guard, mission) in [
+        (&owner_shift, &owner, &assigned_mission),
+        (&other_shift, &other, &unrelated_mission),
+    ] {
+        sqlx::query(
+            "INSERT INTO shifts (id, guard_id, start_time, end_time, client_site, trip_id) VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '1 hour', 'Fixture', $3)",
+        )
+        .bind(id)
+        .bind(guard)
+        .bind(mission)
+        .execute(&db)
+        .await?;
+    }
+
+    let submit = |token: &str, shift: Option<&str>, mission: Option<&str>| {
+        client
+            .post(format!("{url}/api/merit/evaluations/submit"))
+            .bearer_auth(token)
+            .json(&json!({
+                "guardId": owner, "shiftId": shift, "missionId": mission, "rating": 4,
+                "evaluatorName": "Fictional body claim", "evaluatorRole": "superadmin"
+            }))
+    };
+    assert_eq!(
+        submit(&owner_token, None, None).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for (shift, mission) in [
+        (Some(other_shift.as_str()), None),
+        (None, Some(unrelated_mission.as_str())),
+        (Some(owner_shift.as_str()), Some(driven_mission.as_str())),
+    ] {
+        assert_eq!(
+            submit(&supervisor_token, shift, mission)
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let stored_count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM client_evaluations WHERE guard_id = $1")
+            .bind(&owner)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(stored_count, 0);
+    for (shift, mission) in [
+        (Some(owner_shift.as_str()), Some(assigned_mission.as_str())),
+        (None, Some(driven_mission.as_str())),
+        (None, None),
+    ] {
+        assert_eq!(
+            submit(&supervisor_token, shift, mission)
+                .send()
+                .await?
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+    let saved = sqlx::query_as::<_, (String, String)>(
+        "SELECT evaluator_name, evaluator_role FROM client_evaluations WHERE guard_id = $1 AND shift_id = $2 AND mission_id = $3",
+    )
+    .bind(&owner).bind(&owner_shift).bind(&assigned_mission).fetch_one(&db).await?;
+    assert_eq!(
+        saved,
+        ("Fictional integration user".into(), "supervisor".into())
+    );
+
+    let evaluations = format!("{url}/api/merit/evaluations/{owner}");
+    assert_eq!(
+        client
+            .get(&evaluations)
+            .bearer_auth(&other_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for token in [&owner_token, &supervisor_token] {
+        let response = client.get(&evaluations).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["total"], 3);
+    }
+    let history = format!("{url}/api/merit/history/{owner}?category=evaluations");
+    assert_eq!(
+        client
+            .get(&history)
+            .bearer_auth(owner_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(&history)
+            .bearer_auth(supervisor_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn incident_visibility_and_audit_writes_follow_role_and_transaction_boundaries(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

@@ -238,70 +238,91 @@ pub async fn submit_guard_evaluation(
     let claims = utils::require_min_role(&headers, "supervisor")?;
 
     validate_evaluation_rating(payload.rating)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-    let guard_exists = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS(
-               SELECT 1 FROM users
+    let guard_exists = sqlx::query_scalar::<_, String>(
+        r#"SELECT id FROM users
                WHERE id = $1
                  AND LOWER(BTRIM(role)) = 'guard'
                  AND COALESCE(status, 'active') = 'active'
                  AND verified = true
                  AND COALESCE(approval_status, 'approved') = 'approved'
-           )"#,
+               FOR SHARE"#,
     )
     .bind(&payload.guard_id)
-    .fetch_one(db.as_ref())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to validate guard: {}", e)))?;
 
-    if !guard_exists {
+    if guard_exists.is_none() {
         return Err(AppError::BadRequest(
             "Evaluation target must be an active, approved guard".to_string(),
         ));
     }
 
     if let Some(shift_id) = payload.shift_id.as_deref() {
-        let shift_matches = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM shifts WHERE id = $1 AND guard_id = $2)",
+        let shift_mission = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT trip_id FROM shifts WHERE id = $1 AND guard_id = $2 FOR SHARE",
         )
         .bind(shift_id)
         .bind(&payload.guard_id)
-        .fetch_one(db.as_ref())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to validate shift: {}", e)))?;
 
-        if !shift_matches {
-            return Err(AppError::BadRequest(
+        let shift_mission = shift_mission.ok_or_else(|| {
+            AppError::BadRequest(
                 "Selected shift does not belong to the evaluated guard".to_string(),
+            )
+        })?;
+        if payload
+            .mission_id
+            .as_deref()
+            .is_some_and(|mission_id| shift_mission.as_deref() != Some(mission_id))
+        {
+            return Err(AppError::BadRequest(
+                "Selected shift does not belong to the selected mission".to_string(),
             ));
         }
     }
 
     if let Some(mission_id) = payload.mission_id.as_deref() {
-        let mission_exists =
-            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM trips WHERE id = $1)")
-                .bind(mission_id)
-                .fetch_one(db.as_ref())
-                .await
-                .map_err(|e| {
-                    AppError::DatabaseError(format!("Failed to validate mission: {}", e))
-                })?;
+        let mission_matches = sqlx::query_scalar::<_, String>(
+            r#"SELECT t.id FROM trips t
+               WHERE t.id = $1 AND (t.driver_id = $2 OR EXISTS (
+                   SELECT 1 FROM shifts s WHERE s.trip_id = t.id AND s.guard_id = $2 FOR SHARE
+               )) FOR SHARE OF t"#,
+        )
+        .bind(mission_id)
+        .bind(&payload.guard_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to validate mission: {}", e)))?;
 
-        if !mission_exists {
+        if mission_matches.is_none() {
             return Err(AppError::BadRequest(
-                "Selected mission does not exist".to_string(),
+                "Selected mission is not assigned to the evaluated guard".to_string(),
             ));
         }
     }
 
     let evaluator = sqlx::query_as::<_, (String, String)>(
-        "SELECT COALESCE(NULLIF(full_name, ''), username), LOWER(BTRIM(role)) FROM users WHERE id = $1",
+        r#"SELECT COALESCE(NULLIF(full_name, ''), username), LOWER(BTRIM(role))
+           FROM users
+           WHERE id = $1 AND verified IS TRUE
+             AND LOWER(BTRIM(COALESCE(status, 'active'))) = 'active'
+             AND COALESCE(approval_status, 'approved') = 'approved'
+             AND LOWER(BTRIM(role)) IN ('supervisor', 'admin', 'superadmin')
+           FOR SHARE"#,
     )
     .bind(&claims.sub)
-    .fetch_optional(db.as_ref())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to load evaluator identity: {}", e)))?
-    .ok_or_else(|| AppError::Unauthorized("Evaluator account no longer exists".to_string()))?;
+    .ok_or_else(|| AppError::Forbidden("Evaluator is no longer eligible to submit evaluations".to_string()))?;
 
     let comment = payload
         .comment
@@ -328,9 +349,12 @@ pub async fn submit_guard_evaluation(
     .bind(&evaluator.1)
     .bind(payload.rating)
     .bind(comment)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create evaluation: {}", e)))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
     Ok((
         StatusCode::CREATED,
