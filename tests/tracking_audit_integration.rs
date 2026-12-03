@@ -70,6 +70,220 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn shift_swaps_enforce_requester_and_recipient_scope_and_preserve_decisions(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let requester = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let target = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let requester_token = build_token("guard", &requester);
+    let target_token = build_token("guard", &target);
+    let other_token = build_token("guard", &other);
+    let mut staff = Vec::new();
+    for role in ["supervisor", "admin", "superadmin"] {
+        let id = create_fixture_user(&db, role, "unused-fixture-password").await?;
+        staff.push((id.clone(), build_token(role, &id)));
+    }
+
+    let shift = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO shifts (id, guard_id, start_time, end_time, client_site) VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW() + INTERVAL '2 hours', 'Fictional swap site')")
+        .bind(&shift).bind(&requester).execute(&db).await?;
+    let create_url = format!("{url}/api/shifts/swap-request");
+    let payload = json!({"requesterId": requester, "targetId": target, "shiftId": shift, "reason": "Fictional swap reason"});
+    assert_eq!(
+        client
+            .post(&create_url)
+            .json(&payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(&create_url)
+            .bearer_auth(&other_token)
+            .json(&payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&create_url)
+            .bearer_auth(&staff[0].1)
+            .json(&payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let other_shift = json!({"targetId": target, "shiftId": shift});
+    assert_eq!(
+        client
+            .post(&create_url)
+            .bearer_auth(&other_token)
+            .json(&other_shift)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let staff_target = json!({"targetId": staff[0].0, "shiftId": shift});
+    assert_eq!(
+        client
+            .post(&create_url)
+            .bearer_auth(&requester_token)
+            .json(&staff_target)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let unrelated_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM guard_shift_swaps WHERE shift_id = $1")
+            .bind(&shift)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(unrelated_count, 0);
+
+    let response = client
+        .post(&create_url)
+        .bearer_auth(&requester_token)
+        .json(&payload)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = response_json(response).await;
+    let id = response["id"].as_str().expect("swap id");
+    let list_url = format!("{url}/api/shifts/swap-requests");
+    assert_eq!(
+        client.get(&list_url).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let available = [
+        (&requester_token, true),
+        (&target_token, true),
+        (&other_token, false),
+    ];
+    for (token, visible) in available
+        .into_iter()
+        .chain(staff.iter().map(|(_, token)| (token, true)))
+    {
+        let response = client.get(&list_url).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        let items = body["swapRequests"].as_array().expect("swap requests");
+        assert_eq!(items.iter().any(|swap| swap["id"] == id), visible);
+    }
+
+    let respond_url = format!("{list_url}/{id}/respond");
+    let accept = json!({"status": "accepted"});
+    for token in [&requester_token, &other_token] {
+        assert_eq!(
+            client
+                .patch(&respond_url)
+                .bearer_auth(token)
+                .json(&accept)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        client
+            .patch(&respond_url)
+            .bearer_auth(&staff[1].1)
+            .json(&accept)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let initial: (String, bool) =
+        sqlx::query_as("SELECT status, responded_at IS NULL FROM guard_shift_swaps WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(initial, ("pending".to_string(), true));
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .patch(&respond_url)
+                .bearer_auth(&target_token)
+                .json(&accept)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        client
+            .patch(&respond_url)
+            .bearer_auth(&target_token)
+            .json(&json!({"status":"declined"}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let actors: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT action_key, actor_user_id, metadata->>'status' FROM audit_logs WHERE entity_type = 'shift_swap' AND entity_id = $1 ORDER BY created_at",
+    ).bind(id).fetch_all(&db).await?;
+    assert_eq!(
+        actors,
+        vec![
+            (
+                "SHIFT_SWAP_REQUESTED".into(),
+                requester.clone(),
+                "pending".into()
+            ),
+            (
+                "SHIFT_SWAP_RESPONDED".into(),
+                target.clone(),
+                "accepted".into()
+            ),
+        ]
+    );
+    let stored: (String, bool, String) = sqlx::query_as("SELECT g.status, g.responded_at IS NOT NULL, s.guard_id FROM guard_shift_swaps g JOIN shifts s ON s.id = g.shift_id WHERE g.id = $1")
+        .bind(id).fetch_one(&db).await?;
+    assert_eq!(stored, ("accepted".into(), true, requester));
+
+    let stale = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO guard_shift_swaps (id, requester_id, target_id, shift_id) VALUES ($1, $2, $3, $4)")
+        .bind(&stale).bind(&other).bind(&target).bind(&shift).execute(&db).await?;
+    let stale_url = format!("{list_url}/{stale}/respond");
+    assert_eq!(
+        client
+            .patch(&stale_url)
+            .bearer_auth(&target_token)
+            .json(&accept)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .patch(&stale_url)
+            .bearer_auth(&target_token)
+            .json(&json!({"status":"declined"}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn operational_request_decisions_and_audits_commit_or_roll_back_together(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
