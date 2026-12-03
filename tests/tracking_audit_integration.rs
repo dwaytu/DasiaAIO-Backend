@@ -70,6 +70,168 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn reporting_routes_enforce_staff_scope_and_attendance_ownership(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let mut staff = Vec::new();
+    for role in ["supervisor", "admin", "superadmin"] {
+        let id = create_fixture_user(&db, role, "unused-fixture-password").await?;
+        staff.push(build_token(role, &id));
+    }
+
+    let shift = Uuid::new_v4().to_string();
+    let attendance = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO shifts (id, guard_id, start_time, end_time, client_site) VALUES ($1, $2, CURRENT_TIMESTAMP - INTERVAL '2 hours', CURRENT_TIMESTAMP + INTERVAL '2 hours', 'Fictional reporting site')",
+    ).bind(&shift).bind(&owner).execute(&db).await?;
+    sqlx::query(
+        "INSERT INTO attendance (id, guard_id, shift_id, check_in_time, status) VALUES ($1, $2, $3, CURRENT_TIMESTAMP - INTERVAL '2 hours', 'checked_in')",
+    ).bind(&attendance).bind(&owner).bind(&shift).execute(&db).await?;
+
+    let detail = format!("{url}/api/attendance/{owner}");
+    assert_eq!(
+        client
+            .get(&detail)
+            .bearer_auth(other_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for token in std::iter::once(&owner_token).chain(staff.iter()) {
+        let response = client.get(&detail).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["attendance"][0]["id"], attendance);
+    }
+
+    for path in [
+        "/api/analytics",
+        "/api/analytics/trends",
+        "/api/analytics/guard-reliability",
+        "/api/analytics/guard-performance-report",
+        "/api/analytics/evaluations",
+        "/api/attendance/dtr",
+    ] {
+        let endpoint = format!("{url}{path}");
+        assert_eq!(
+            client.get(&endpoint).send().await?.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        assert_eq!(
+            client
+                .get(&endpoint)
+                .bearer_auth(&owner_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        for token in &staff {
+            let response = client.get(&endpoint).bearer_auth(token).send().await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = response_json(response).await;
+            assert!(body.is_object() || body.is_array(), "{path}");
+        }
+    }
+    let dtr = format!("{url}/api/attendance/dtr");
+    let filtered = client
+        .get(&dtr)
+        .query(&[("guardId", &owner)])
+        .bearer_auth(&staff[0])
+        .send()
+        .await?;
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let filtered = response_json(filtered).await;
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"][0]["attendanceId"], attendance);
+    assert_eq!(filtered["items"][0]["guardId"], owner);
+    for path in [
+        "/api/attendance/dtr?from=invalid-date",
+        "/api/analytics/guard-performance-report?from=invalid-date",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{url}{path}"))
+                .bearer_auth(&staff[0])
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_photo_aliases_protect_writes_and_validate_media_type(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let photo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/Yo3g4sAAAAASUVORK5CYII=";
+    let stored = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT profile_photo FROM users WHERE id = $1")
+            .bind(&owner)
+            .fetch_one(&db)
+            .await
+    };
+
+    for prefix in ["user", "users"] {
+        let endpoint = format!("{url}/api/{prefix}/{owner}/profile-photo");
+        let put = |token: &str, data: &str| {
+            client
+                .put(&endpoint)
+                .bearer_auth(token)
+                .json(&json!({"profilePhoto": data}))
+        };
+        let remove = |token: &str| client.delete(&endpoint).bearer_auth(token);
+        assert_eq!(
+            put(&other_token, photo).send().await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            put(&owner_token, "data:text/plain;base64,SGVsbG8=")
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(stored().await?.is_none());
+        assert_eq!(
+            put(&owner_token, photo).send().await?.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            remove(&other_token).send().await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(stored().await?.as_deref(), Some(photo));
+        assert_eq!(remove(&owner_token).send().await?.status(), StatusCode::OK);
+        assert!(stored().await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_and_directory_reads_keep_role_boundaries_and_omit_credentials(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
