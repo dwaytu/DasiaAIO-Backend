@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::{
     error::AppResult,
     models::{CreateOperationalRequest, OperationalRequestDecision, ResubmitOperationalRequest},
-    services::operational_requests::{self, RequestListFilters},
+    services::operational_requests::{self, RequestAudit, RequestListFilters},
     utils,
 };
 
@@ -35,14 +35,29 @@ fn claims(headers: &HeaderMap) -> AppResult<utils::TokenClaims> {
     utils::verify_token(&token)
 }
 
+fn audit_context(headers: &HeaderMap) -> RequestAudit<'_> {
+    RequestAudit {
+        source_ip: utils::extract_requester(headers),
+        user_agent: headers
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok()),
+    }
+}
+
 pub async fn create_request(
     State(db): State<Arc<PgPool>>,
     headers: HeaderMap,
     Json(payload): Json<CreateOperationalRequest>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
     let actor = claims(&headers)?;
-    let request =
-        operational_requests::create_request(db.as_ref(), &actor.sub, &actor.role, payload).await?;
+    let request = operational_requests::create_request(
+        db.as_ref(),
+        &actor.sub,
+        &actor.role,
+        payload,
+        audit_context(&headers),
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(json!({ "request": request }))))
 }
 
@@ -108,7 +123,7 @@ pub async fn get_my_resources(
 }
 
 macro_rules! decision_handler {
-    ($name:ident, $service:ident) => {
+    ($name:ident, $action:literal) => {
         pub async fn $name(
             State(db): State<Arc<PgPool>>,
             headers: HeaderMap,
@@ -116,12 +131,14 @@ macro_rules! decision_handler {
             Json(payload): Json<OperationalRequestDecision>,
         ) -> AppResult<Json<Value>> {
             let actor = claims(&headers)?;
-            let request = operational_requests::$service(
+            let request = operational_requests::transition_request(
                 db.as_ref(),
                 &actor.sub,
                 &actor.role,
                 &request_id,
+                $action,
                 payload,
+                audit_context(&headers),
             )
             .await?;
             Ok(Json(json!({ "request": request })))
@@ -129,12 +146,12 @@ macro_rules! decision_handler {
     };
 }
 
-decision_handler!(approve_request, approve_request);
-decision_handler!(reject_request, reject_request);
-decision_handler!(return_for_correction, return_for_correction);
-decision_handler!(cancel_request, cancel_request);
-decision_handler!(start_request, start_request);
-decision_handler!(complete_request, complete_request);
+decision_handler!(approve_request, "approve");
+decision_handler!(reject_request, "reject");
+decision_handler!(return_for_correction, "return_for_correction");
+decision_handler!(cancel_request, "cancel");
+decision_handler!(start_request, "start");
+decision_handler!(complete_request, "complete");
 
 pub async fn archive_request(
     State(db): State<Arc<PgPool>>,
@@ -142,9 +159,14 @@ pub async fn archive_request(
     Path(request_id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let actor = claims(&headers)?;
-    let request =
-        operational_requests::archive_request(db.as_ref(), &actor.sub, &actor.role, &request_id)
-            .await?;
+    let request = operational_requests::archive_request(
+        db.as_ref(),
+        &actor.sub,
+        &actor.role,
+        &request_id,
+        audit_context(&headers),
+    )
+    .await?;
     Ok(Json(json!({ "request": request })))
 }
 
@@ -161,6 +183,7 @@ pub async fn resubmit_request(
         &actor.role,
         &request_id,
         payload,
+        audit_context(&headers),
     )
     .await?;
     Ok(Json(json!({ "request": request })))

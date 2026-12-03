@@ -23,6 +23,11 @@ const STATUSES: &[&str] = &[
     "cancelled",
 ];
 
+pub(crate) struct RequestAudit<'a> {
+    pub source_ip: String,
+    pub user_agent: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RequestListFilters {
     pub status: Option<String>,
@@ -276,6 +281,42 @@ async fn insert_event(
     Ok(())
 }
 
+async fn audit_request_write(
+    transaction: &mut Transaction<'_, Postgres>,
+    audit: RequestAudit<'_>,
+    actor_id: &str,
+    request_id: &str,
+    action: Option<&str>,
+) -> AppResult<()> {
+    let (path, status) = match action {
+        Some(action) => (
+            format!(
+                "/api/operational-requests/{request_id}/{}",
+                action.replace('_', "-")
+            ),
+            200,
+        ),
+        None => ("/api/operational-requests".to_string(), 201),
+    };
+    sqlx::query(
+        r#"INSERT INTO audit_logs
+           (id, actor_user_id, action_key, entity_type, entity_id, result, reason, source_ip, user_agent, metadata)
+           VALUES ($1, $2, $3, 'operational-requests', $4, 'success', $5, $6, $7, $8)"#,
+    )
+    .bind(utils::generate_id())
+    .bind(actor_id)
+    .bind(format!("POST {path}"))
+    .bind(request_id)
+    .bind(format!("HTTP {status}"))
+    .bind(audit.source_ip)
+    .bind(audit.user_agent)
+    .bind(json!({ "status": status, "path": path, "method": "POST" }))
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| AppError::DatabaseError(format!("Failed to audit request write: {error}")))?;
+    Ok(())
+}
+
 async fn validate_request_context(
     transaction: &mut Transaction<'_, Postgres>,
     requester_id: &str,
@@ -405,11 +446,12 @@ async fn notify_reviewers(
     Ok(())
 }
 
-pub async fn create_request(
+pub(crate) async fn create_request(
     pool: &PgPool,
     requester_id: &str,
     requester_role: &str,
     payload: CreateOperationalRequest,
+    audit: RequestAudit<'_>,
 ) -> AppResult<OperationalRequest> {
     if !utils::has_permission(requester_role, "create_operational_request") {
         return Err(AppError::Forbidden(
@@ -498,6 +540,7 @@ pub async fn create_request(
         "operational_request_pending",
     )
     .await?;
+    audit_request_write(&mut transaction, audit, requester_id, &id, None).await?;
 
     transaction
         .commit()
@@ -697,11 +740,12 @@ pub async fn get_events(
         .map_err(|e| AppError::DatabaseError(format!("Failed to load request history: {}", e)))
 }
 
-pub async fn archive_request(
+pub(crate) async fn archive_request(
     pool: &PgPool,
     actor_id: &str,
     actor_role: &str,
     request_id: &str,
+    audit: RequestAudit<'_>,
 ) -> AppResult<OperationalRequest> {
     if utils::role_rank(actor_role).unwrap_or_default() < 3 {
         return Err(AppError::Forbidden(
@@ -709,6 +753,9 @@ pub async fn archive_request(
         ));
     }
 
+    let mut transaction = pool.begin().await.map_err(|error| {
+        AppError::DatabaseError(format!("Failed to start archive transaction: {error}"))
+    })?;
     let result = sqlx::query(
         r#"UPDATE operational_requests
            SET archived_by = $1, archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
@@ -718,7 +765,7 @@ pub async fn archive_request(
     )
     .bind(actor_id)
     .bind(request_id)
-    .execute(pool)
+    .execute(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to clear operational request: {}", e)))?;
 
@@ -729,6 +776,17 @@ pub async fn archive_request(
         ));
     }
 
+    audit_request_write(
+        &mut transaction,
+        audit,
+        actor_id,
+        request_id,
+        Some("archive"),
+    )
+    .await?;
+    transaction.commit().await.map_err(|error| {
+        AppError::DatabaseError(format!("Failed to commit request archive: {error}"))
+    })?;
     get_request(pool, actor_id, actor_role, request_id).await
 }
 
@@ -784,13 +842,14 @@ pub async fn get_my_resources(
     }))
 }
 
-async fn transition_request(
+pub(crate) async fn transition_request(
     pool: &PgPool,
     actor_id: &str,
     actor_role: &str,
     request_id: &str,
     action: &str,
     payload: OperationalRequestDecision,
+    audit: RequestAudit<'_>,
 ) -> AppResult<OperationalRequest> {
     let reason = optional_text(payload.reason.as_deref(), "Reason", 2_000)?;
     let role_rank = utils::role_rank(actor_role).unwrap_or_default();
@@ -969,6 +1028,7 @@ async fn transition_request(
         &notification_message,
     )
     .await?;
+    audit_request_write(&mut transaction, audit, actor_id, request_id, Some(action)).await?;
 
     transaction
         .commit()
@@ -1046,12 +1106,13 @@ async fn fulfill_linked_resource(
     Ok(())
 }
 
-pub async fn resubmit_request(
+pub(crate) async fn resubmit_request(
     pool: &PgPool,
     actor_id: &str,
     actor_role: &str,
     request_id: &str,
     payload: ResubmitOperationalRequest,
+    audit: RequestAudit<'_>,
 ) -> AppResult<OperationalRequest> {
     if !utils::has_permission(actor_role, "create_operational_request") {
         return Err(AppError::Forbidden(
@@ -1128,80 +1189,20 @@ pub async fn resubmit_request(
         "operational_request_resubmitted",
     )
     .await?;
+    audit_request_write(
+        &mut transaction,
+        audit,
+        actor_id,
+        request_id,
+        Some("resubmit"),
+    )
+    .await?;
     transaction
         .commit()
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to commit resubmission: {}", e)))?;
 
     get_request(pool, actor_id, actor_role, request_id).await
-}
-
-pub async fn approve_request(
-    pool: &PgPool,
-    actor_id: &str,
-    actor_role: &str,
-    request_id: &str,
-    payload: OperationalRequestDecision,
-) -> AppResult<OperationalRequest> {
-    transition_request(pool, actor_id, actor_role, request_id, "approve", payload).await
-}
-
-pub async fn reject_request(
-    pool: &PgPool,
-    actor_id: &str,
-    actor_role: &str,
-    request_id: &str,
-    payload: OperationalRequestDecision,
-) -> AppResult<OperationalRequest> {
-    transition_request(pool, actor_id, actor_role, request_id, "reject", payload).await
-}
-
-pub async fn return_for_correction(
-    pool: &PgPool,
-    actor_id: &str,
-    actor_role: &str,
-    request_id: &str,
-    payload: OperationalRequestDecision,
-) -> AppResult<OperationalRequest> {
-    transition_request(
-        pool,
-        actor_id,
-        actor_role,
-        request_id,
-        "return_for_correction",
-        payload,
-    )
-    .await
-}
-
-pub async fn cancel_request(
-    pool: &PgPool,
-    actor_id: &str,
-    actor_role: &str,
-    request_id: &str,
-    payload: OperationalRequestDecision,
-) -> AppResult<OperationalRequest> {
-    transition_request(pool, actor_id, actor_role, request_id, "cancel", payload).await
-}
-
-pub async fn start_request(
-    pool: &PgPool,
-    actor_id: &str,
-    actor_role: &str,
-    request_id: &str,
-    payload: OperationalRequestDecision,
-) -> AppResult<OperationalRequest> {
-    transition_request(pool, actor_id, actor_role, request_id, "start", payload).await
-}
-
-pub async fn complete_request(
-    pool: &PgPool,
-    actor_id: &str,
-    actor_role: &str,
-    request_id: &str,
-    payload: OperationalRequestDecision,
-) -> AppResult<OperationalRequest> {
-    transition_request(pool, actor_id, actor_role, request_id, "complete", payload).await
 }
 
 #[cfg(test)]

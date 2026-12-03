@@ -70,6 +70,212 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn operational_request_decisions_and_audits_commit_or_roll_back_together(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let guard = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let guard_token = build_token("guard", &guard);
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let supervisor_token = build_token("supervisor", &supervisor);
+    let admin = create_fixture_user(&db, "admin", "unused-fixture-password").await?;
+    let admin_token = build_token("admin", &admin);
+    let superadmin = create_fixture_user(&db, "superadmin", "unused-fixture-password").await?;
+    let superadmin_token = build_token("superadmin", &superadmin);
+    let base = format!("{url}/api/operational-requests");
+    let draft = json!({"requestType": "service", "subject": "Fictional repair", "reason": "Fixture service request"});
+
+    sqlx::raw_sql(r#"
+        CREATE OR REPLACE FUNCTION fixture_reject_request_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.result = 'success' AND NEW.entity_type = 'operational-requests'
+               AND EXISTS (SELECT 1 FROM users WHERE id = NEW.actor_user_id AND full_name = 'Fixture blocks request audit') THEN
+                RAISE EXCEPTION 'Fixture blocks request success audit';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER fixture_reject_request_audit BEFORE INSERT ON audit_logs
+        FOR EACH ROW EXECUTE FUNCTION fixture_reject_request_audit();
+    "#).execute(&db).await?;
+    let mark = |id: &str, blocked: bool| {
+        let id = id.to_owned();
+        let db = db.clone();
+        async move {
+            let name = if blocked {
+                "Fixture blocks request audit"
+            } else {
+                "Fictional integration user"
+            };
+            sqlx::query("UPDATE users SET full_name = $1 WHERE id = $2")
+                .bind(name)
+                .bind(id)
+                .execute(&db)
+                .await
+        }
+    };
+    mark(&guard, true).await?;
+    assert_eq!(
+        client
+            .post(&base)
+            .bearer_auth(&guard_token)
+            .json(&draft)
+            .send()
+            .await?
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let created_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM operational_requests WHERE requester_id = $1")
+            .bind(&guard)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(created_count, 0);
+    mark(&guard, false).await?;
+
+    let request = client
+        .post(&base)
+        .bearer_auth(&guard_token)
+        .json(&draft)
+        .send()
+        .await?;
+    assert_eq!(request.status(), StatusCode::CREATED);
+    let request = response_json(request).await;
+    let id = request["request"]["id"].as_str().expect("request ID");
+    let decide = |action: &str, token: &str, body: &Value| {
+        client
+            .post(format!("{base}/{id}/{action}"))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+    };
+    let empty = json!({});
+    assert_eq!(
+        decide("approve", &supervisor_token, &empty).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        decide("approve", &guard_token, &empty).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    mark(&admin, true).await?;
+    assert_eq!(
+        decide("approve", &admin_token, &empty).await?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let state: (String, bool, i64, i64) = sqlx::query_as(
+        "SELECT status, reviewer_id IS NULL, (SELECT count(*) FROM operational_request_events WHERE request_id = $1), (SELECT count(*) FROM notifications WHERE related_request_id = $1 AND user_id = $2) FROM operational_requests WHERE id = $1",
+    ).bind(id).bind(&guard).fetch_one(&db).await?;
+    assert_eq!(state, ("pending".to_string(), true, 1, 0));
+    mark(&admin, false).await?;
+    assert_eq!(
+        decide("start", &admin_token, &empty).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        decide("approve", &admin_token, &empty).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        decide("approve", &superadmin_token, &empty).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        decide("start", &admin_token, &empty).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        decide("complete", &superadmin_token, &empty)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    mark(&admin, true).await?;
+    assert_eq!(
+        decide("archive", &admin_token, &empty).await?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let unarchived: bool =
+        sqlx::query_scalar("SELECT archived_at IS NULL FROM operational_requests WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await?;
+    assert!(unarchived);
+    assert_eq!(
+        decide("archive", &superadmin_token, &empty).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        decide("archive", &superadmin_token, &empty).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let actors: Vec<(String, String)> = sqlx::query_as("SELECT action_key, actor_user_id FROM audit_logs WHERE entity_id = $1 AND entity_type = 'operational-requests' AND result = 'success' ORDER BY created_at")
+        .bind(id).fetch_all(&db).await?;
+    assert_eq!(
+        actors,
+        vec![
+            ("POST /api/operational-requests".to_string(), guard.clone()),
+            (
+                format!("POST /api/operational-requests/{id}/approve"),
+                admin.clone()
+            ),
+            (
+                format!("POST /api/operational-requests/{id}/start"),
+                admin.clone()
+            ),
+            (
+                format!("POST /api/operational-requests/{id}/complete"),
+                superadmin.clone()
+            ),
+            (
+                format!("POST /api/operational-requests/{id}/archive"),
+                superadmin.clone()
+            ),
+        ]
+    );
+
+    let request = client
+        .post(&base)
+        .bearer_auth(&guard_token)
+        .json(&draft)
+        .send()
+        .await?;
+    assert_eq!(request.status(), StatusCode::CREATED);
+    let request = response_json(request).await;
+    let rejected = request["request"]["id"].as_str().expect("request ID");
+    let reject_url = format!("{base}/{rejected}/reject");
+    assert_eq!(
+        client
+            .post(&reject_url)
+            .bearer_auth(&superadmin_token)
+            .json(&empty)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let rejection = json!({"reason": "Fictional rejection note"});
+    assert_eq!(
+        client
+            .post(&reject_url)
+            .bearer_auth(&superadmin_token)
+            .json(&rejection)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let state: (String, String, bool) = sqlx::query_as(
+        "SELECT o.status, a.actor_user_id, a.created_at = o.reviewed_at AND NOT (a.metadata ? 'reason') FROM operational_requests o JOIN audit_logs a ON a.entity_id = o.id WHERE o.id = $1 AND a.action_key = $2 AND a.result = 'success'",
+    ).bind(rejected).bind(format!("POST /api/operational-requests/{rejected}/reject")).fetch_one(&db).await?;
+    assert_eq!(state, ("rejected".to_string(), superadmin, true));
+    Ok(())
+}
+
+#[tokio::test]
 async fn personnel_update_and_delete_aliases_enforce_ownership_and_role_hierarchy(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
