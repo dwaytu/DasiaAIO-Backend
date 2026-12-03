@@ -70,6 +70,183 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn trip_lifecycle_validates_allocation_roles_and_completion_state(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let driver = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let suspended = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
+        .bind(&suspended)
+        .execute(&db)
+        .await?;
+    let guard_token = build_token("guard", &driver);
+    let mut staff = Vec::new();
+    for role in ["supervisor", "admin", "superadmin"] {
+        let id = create_fixture_user(&db, role, "unused-fixture-password").await?;
+        staff.push(build_token(role, &id));
+    }
+
+    let car = Uuid::new_v4().to_string();
+    let other_car = Uuid::new_v4().to_string();
+    for id in [&car, &other_car] {
+        sqlx::query("INSERT INTO armored_cars (id, license_plate, plate_number, vin, model, manufacturer, capacity_kg, status) VALUES ($1, $1, $1, $1, 'Fixture', 'Fixture', 1000, 'available')")
+            .bind(id).execute(&db).await?;
+    }
+    let allocation = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO car_allocations (id, car_id, client_id, status) VALUES ($1, $2, 'fictional-client', 'active')")
+        .bind(&allocation).bind(&other_car).execute(&db).await?;
+
+    let create_url = format!("{url}/api/trips");
+    let end_url = format!("{url}/api/trips/end");
+    let create_body = |car: &str, driver: &str, allocation: Option<&str>| json!({"carId": car, "driverId": driver, "allocationId": allocation, "startLocation": "Fixture depot"});
+    let valid_body = create_body(&other_car, &driver, Some(&allocation));
+    let end_body = json!({"tripId": Uuid::new_v4().to_string(), "endLocation": "Fixture site", "distanceKm": "12.50"});
+    for (route, body) in [(&create_url, &valid_body), (&end_url, &end_body)] {
+        assert_eq!(
+            client.post(route).json(body).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(route)
+                .bearer_auth(&guard_token)
+                .json(body)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for invalid in [
+        create_body(&car, &driver, Some(&allocation)),
+        create_body(&car, &suspended, None),
+    ] {
+        assert_eq!(
+            client
+                .post(&create_url)
+                .bearer_auth(&staff[0])
+                .json(&invalid)
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM trips WHERE car_id IN ($1, $2)")
+        .bind(&car)
+        .bind(&other_car)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(rejected, 0);
+    assert_eq!(
+        client
+            .post(&end_url)
+            .bearer_auth(&staff[0])
+            .json(&end_body)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let created = client
+        .post(&create_url)
+        .bearer_auth(&staff[0])
+        .json(&valid_body)
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let trip = created["tripId"].as_str().expect("created trip ID");
+    let invalid_end = json!({"tripId": trip, "endLocation": "Fixture site", "distanceKm": "NaN"});
+    assert_eq!(
+        client
+            .post(&end_url)
+            .bearer_auth(&staff[1])
+            .json(&invalid_end)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let before: (String, bool) =
+        sqlx::query_as("SELECT status, end_time IS NULL FROM trips WHERE id = $1")
+            .bind(trip)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(before, ("in_transit".to_string(), true));
+
+    let completed = json!({"tripId": trip, "endLocation": "Fixture site", "distanceKm": "12.50"});
+    let duplicate =
+        json!({"tripId": trip, "endLocation": "Other fictional site", "distanceKm": "15"});
+    assert_eq!(
+        client
+            .post(&end_url)
+            .bearer_auth(&staff[1])
+            .json(&completed)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(&end_url)
+            .bearer_auth(&staff[2])
+            .json(&duplicate)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let after: (String, String, String, f64, bool) = sqlx::query_as(
+        "SELECT status, allocation_id, end_location, distance_km::FLOAT8, end_time >= start_time FROM trips WHERE id = $1",
+    ).bind(trip).fetch_one(&db).await?;
+    assert_eq!(
+        after,
+        (
+            "completed".to_string(),
+            allocation,
+            "Fixture site".to_string(),
+            12.5,
+            true
+        )
+    );
+
+    let car_history_url = format!("{url}/api/trips/car/{other_car}");
+    for route in [&create_url, &car_history_url] {
+        assert_eq!(
+            client.get(route).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(route)
+                .bearer_auth(&guard_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        for token in &staff {
+            let response = client.get(route).bearer_auth(token).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let records = response_json(response).await;
+            assert!(records
+                .as_array()
+                .expect("trip list")
+                .iter()
+                .any(|record| record["id"] == trip));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reporting_routes_enforce_staff_scope_and_attendance_ownership(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

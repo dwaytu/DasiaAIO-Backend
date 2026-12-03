@@ -659,8 +659,23 @@ pub async fn create_trip(
 
     let id = utils::generate_id();
 
-    sqlx::query(
-        "INSERT INTO trips (id, car_id, driver_id, allocation_id, start_location, start_time, mission_details, status) VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, $6, $7)"
+    let inserted = sqlx::query(
+        r#"WITH eligible AS (
+            SELECT c.id AS car_id, u.id AS driver_id
+            FROM armored_cars c CROSS JOIN users u
+            WHERE c.id = $2 AND c.status NOT IN ('maintenance', 'inactive')
+              AND u.id = $3 AND u.verified = TRUE
+              AND COALESCE(u.approval_status, 'approved') = 'approved'
+              AND LOWER(BTRIM(COALESCE(u.status, 'active'))) = 'active'
+              AND ($4::TEXT IS NULL OR EXISTS (
+                  SELECT 1 FROM car_allocations a
+                  WHERE a.id = $4 AND a.car_id = c.id AND a.status = 'active'
+                  FOR SHARE
+              ))
+            FOR SHARE OF c, u
+        )
+        INSERT INTO trips (id, car_id, driver_id, allocation_id, start_location, start_time, mission_details, status)
+        SELECT $1, car_id, driver_id, $4, $5, CURRENT_TIMESTAMP, $6, 'in_transit' FROM eligible"#,
     )
     .bind(&id)
     .bind(&payload.car_id)
@@ -668,10 +683,15 @@ pub async fn create_trip(
     .bind(&payload.allocation_id)
     .bind(&payload.start_location)
     .bind(&payload.mission_details)
-    .bind("in_transit")
     .execute(db.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create trip: {}", e)))?;
+
+    if inserted.rows_affected() == 0 {
+        return Err(AppError::BadRequest(
+            "An available vehicle, an active approved driver, and a matching active allocation when supplied are required".to_string(),
+        ));
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -689,24 +709,50 @@ pub async fn end_trip(
 ) -> AppResult<Json<serde_json::Value>> {
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
-    // Parse distance_km string to f64 for the DECIMAL column; null if unparseable.
-    let distance_km_f64: Option<f64> = payload
+    let distance_km = payload
         .distance_km
         .as_deref()
-        .and_then(|s| s.parse::<f64>().ok());
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|distance| (0.0..=99_999_999.99).contains(distance))
+                .ok_or_else(|| AppError::BadRequest("Invalid trip distance".to_string()))
+        })
+        .transpose()?;
+
+    let mut tx = db.begin().await.map_err(end_trip_error)?;
+    let status: String = sqlx::query_scalar("SELECT status FROM trips WHERE id = $1 FOR UPDATE")
+        .bind(&payload.trip_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(end_trip_error)?
+        .ok_or_else(|| AppError::NotFound("Trip not found".to_string()))?;
+    if !matches!(status.as_str(), "in_transit" | "in_progress" | "active") {
+        return Err(AppError::Conflict(
+            "Only an active trip can be completed".to_string(),
+        ));
+    }
 
     sqlx::query(
-        "UPDATE trips SET end_location = $1, distance_km = $2, end_time = CURRENT_TIMESTAMP, status = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4"
+        "UPDATE trips SET end_location = $1, distance_km = $2, end_time = CURRENT_TIMESTAMP,
+         status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = $3",
     )
     .bind(&payload.end_location)
-    .bind(distance_km_f64)
-    .bind("completed")
+    .bind(distance_km)
     .bind(&payload.trip_id)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to end trip: {}", e)))?;
+    .map_err(end_trip_error)?;
+    tx.commit().await.map_err(end_trip_error)?;
 
     Ok(Json(json!({ "message": "Trip completed successfully" })))
+}
+
+fn end_trip_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Failed to end trip: {error}"))
 }
 
 pub async fn get_car_trips(
