@@ -70,6 +70,222 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn post_check_exceptions_and_follow_up_enforce_site_scope_and_audit_integrity(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let staff = |id: &str| build_token("supervisor", id);
+    let guard = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let guard_token = build_token("guard", &guard);
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let owner_token = staff(&supervisor);
+    let other_token = staff(&other);
+    let admin = create_fixture_user(&db, "admin", "unused-fixture-password").await?;
+    let admin_token = build_token("admin", &admin);
+    let site = Uuid::new_v4().to_string();
+    let shift = Uuid::new_v4().to_string();
+    let missed = Uuid::new_v4().to_string();
+    let pending = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO client_sites (id, name, latitude, longitude) VALUES ($1, 'Fictional exception site', 0, 0)")
+        .bind(&site).execute(&db).await?;
+    let settings = json!({"enabled": true, "responseMinutes": 5, "supervisorId": supervisor});
+    assert_eq!(
+        client
+            .put(format!("{url}/api/post-checks/sites/{site}"))
+            .bearer_auth(&admin_token)
+            .json(&settings)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let now: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db)
+        .await?;
+    sqlx::query("INSERT INTO shifts (id, guard_id, start_time, end_time, client_site, status) VALUES ($1, $2, $3, $4, $5, 'scheduled')")
+        .bind(&shift).bind(&guard).bind(now - Duration::minutes(30)).bind(now + Duration::hours(1)).bind(&site).execute(&db).await?;
+    sqlx::query("INSERT INTO post_checks (id, shift_id, guard_id, site_id, scheduled_at, sent_at, due_at, missed_at) VALUES ($1, $2, $3, $4, $5, $5, $6, $6)")
+        .bind(&missed).bind(&shift).bind(&guard).bind(&site).bind(now - Duration::minutes(15)).bind(now - Duration::minutes(10)).execute(&db).await?;
+
+    let resolve_url = format!("{url}/api/post-checks/{missed}/resolve");
+    let notes = "Fictional supervisor-only notes";
+    let outcome = json!({"method": "phone", "outcome": "confirmed_present", "notes": notes});
+    assert_eq!(
+        client
+            .put(&resolve_url)
+            .bearer_auth(&guard_token)
+            .json(&outcome)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .put(&resolve_url)
+            .bearer_auth(&other_token)
+            .json(&outcome)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for _ in 0..2 {
+        let response = client
+            .put(&resolve_url)
+            .bearer_auth(&owner_token)
+            .json(&outcome)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["resolvedBy"], supervisor);
+    }
+    let different_outcome = json!({"method": "phone", "outcome": "confirmed_away"});
+    assert_eq!(
+        client
+            .put(&resolve_url)
+            .bearer_auth(&owner_token)
+            .json(&different_outcome)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let events: Vec<(String, bool)> = sqlx::query_as("SELECT actor_user_id, metadata ? 'notes' FROM audit_logs WHERE entity_id = $1 AND action_key = 'POST_CHECK_FOLLOW_UP_RECORDED'")
+        .bind(&missed).fetch_all(&db).await?;
+    assert_eq!(events, vec![(supervisor.clone(), false)]);
+    let response = client
+        .get(format!("{url}/api/post-checks/mine"))
+        .bearer_auth(&guard_token)
+        .send()
+        .await?;
+    let body = response_json(response).await;
+    let visible = body["checks"]
+        .as_array()
+        .expect("guard check list")
+        .iter()
+        .find(|item| item["id"] == missed)
+        .expect("guard's missed check");
+    assert_eq!(visible["outcome"], "confirmed_present");
+    assert!(visible["notes"].is_null() && visible["resolvedBy"].is_null());
+
+    let trigger = json!({"requestId": pending, "shiftId": shift, "guardId": guard, "siteId": site});
+    assert_eq!(
+        client
+            .post(format!("{url}/api/post-checks/trigger"))
+            .bearer_auth(&admin_token)
+            .json(&trigger)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let exception_url = format!("{url}/api/post-checks/exceptions");
+    let exception_body = json!({"shiftId": shift, "kind": "break", "startsAt": now, "endsAt": now + Duration::minutes(10)});
+    assert_eq!(
+        client
+            .post(&exception_url)
+            .bearer_auth(&guard_token)
+            .json(&exception_body)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&exception_url)
+            .bearer_auth(&other_token)
+            .json(&exception_body)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let invalid_window = json!({"shiftId": shift, "kind": "break", "startsAt": now, "endsAt": now + Duration::hours(2)});
+    assert_eq!(
+        client
+            .post(&exception_url)
+            .bearer_auth(&owner_token)
+            .json(&invalid_window)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let unmodified: bool =
+        sqlx::query_scalar("SELECT cancelled_at IS NULL FROM post_checks WHERE id = $1")
+            .bind(&pending)
+            .fetch_one(&db)
+            .await?;
+    assert!(unmodified);
+
+    let created = client
+        .post(&exception_url)
+        .bearer_auth(&owner_token)
+        .json(&exception_body)
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::OK);
+    let created = response_json(created).await;
+    let exception = created["id"].as_str().expect("exception ID");
+    let duplicate = client
+        .post(&exception_url)
+        .bearer_auth(&owner_token)
+        .json(&exception_body)
+        .send()
+        .await?;
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    assert_eq!(response_json(duplicate).await["id"], exception);
+    let prompt: (bool, bool) = sqlx::query_as("SELECT COALESCE(p.cancelled_at = e.created_at, false), n.read FROM post_checks p JOIN post_check_exceptions e ON e.shift_id = p.shift_id JOIN notifications n ON n.id = p.id WHERE p.id = $1 AND e.id = $2")
+        .bind(&pending).bind(exception).fetch_one(&db).await?;
+    assert_eq!(prompt, (true, true));
+
+    let revoke_url = format!("{exception_url}/{exception}");
+    assert_eq!(
+        client
+            .delete(&revoke_url)
+            .bearer_auth(&other_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .delete(&revoke_url)
+                .bearer_auth(&owner_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let audit: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action_key, actor_user_id FROM audit_logs WHERE entity_id = $1 ORDER BY created_at",
+    )
+    .bind(exception)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        audit,
+        vec![
+            ("POST_CHECK_EXCEPTION_RECORDED".into(), supervisor.clone()),
+            ("POST_CHECK_EXCEPTION_REVOKED".into(), supervisor)
+        ]
+    );
+    let revoked: (bool, bool) = sqlx::query_as("SELECT e.revoked_at IS NOT NULL, p.cancelled_at IS NOT NULL FROM post_check_exceptions e JOIN post_checks p ON p.shift_id = e.shift_id WHERE e.id = $1 AND p.id = $2")
+        .bind(exception).bind(&pending).fetch_one(&db).await?;
+    assert_eq!(revoked, (true, true));
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_check_settings_enforce_scope_and_cancel_prompts_before_auditing_disable(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

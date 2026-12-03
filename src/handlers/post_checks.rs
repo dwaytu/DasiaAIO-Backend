@@ -659,12 +659,9 @@ async fn create_exception(
             "Choose a time window within the shift that has yet to end.".into(),
         ));
     }
-    reconcile_in_flight(&mut tx, now)
-        .await
-        .map_err(database_error)?;
     let exception = sqlx::query_as::<_, Exception>(
-        r#"INSERT INTO post_check_exceptions (id, shift_id, guard_id, site_id, kind, starts_at, ends_at, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        r#"INSERT INTO post_check_exceptions (id, shift_id, guard_id, site_id, kind, starts_at, ends_at, created_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            RETURNING id, shift_id, kind, starts_at, ends_at"#,
     )
     .bind(utils::generate_id())
@@ -675,9 +672,13 @@ async fn create_exception(
     .bind(input.starts_at)
     .bind(input.ends_at)
     .bind(&manager.sub)
+    .bind(now)
     .fetch_one(&mut *tx)
     .await
     .map_err(database_error)?;
+    reconcile_in_flight(&mut tx, now)
+        .await
+        .map_err(database_error)?;
     audit(
         &mut tx,
         &manager.sub,
