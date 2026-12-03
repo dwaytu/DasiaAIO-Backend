@@ -70,6 +70,174 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn personnel_update_and_delete_aliases_enforce_ownership_and_role_hierarchy(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let guard = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let guard_token = build_token("guard", &guard);
+    let other_guard = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other_guard_token = build_token("guard", &other_guard);
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let supervisor_token = build_token("supervisor", &supervisor);
+    let admin = create_fixture_user(&db, "admin", "unused-fixture-password").await?;
+    let admin_token = build_token("admin", &admin);
+    let owner = create_fixture_user(&db, "superadmin", "unused-fixture-password").await?;
+    let owner_token = build_token("superadmin", &owner);
+
+    for alias in ["user", "users"] {
+        let endpoint = |id: &str| format!("{url}/api/{alias}/{id}");
+        let guard_url = endpoint(&guard);
+        let name = format!("Fictional profile via {alias}");
+        let profile = json!({
+            "fullName": name, "role": "superadmin", "verified": false,
+            "approvalStatus": "pending", "password": "unused-profile-field"
+        });
+        assert_eq!(
+            client.put(&guard_url).json(&profile).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .put(&guard_url)
+                .bearer_auth(&other_guard_token)
+                .json(&profile)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .put(endpoint(&admin))
+                .bearer_auth(&supervisor_token)
+                .json(&profile)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .put(endpoint(&owner))
+                .bearer_auth(&admin_token)
+                .json(&profile)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .put(&guard_url)
+                .bearer_auth(&guard_token)
+                .json(&profile)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        let stored: (String, String, bool, String, bool) = sqlx::query_as(
+            "SELECT full_name, role, verified, approval_status, password = 'unused-fixture-password' FROM users WHERE id = $1",
+        ).bind(&guard).fetch_one(&db).await?;
+        assert_eq!(
+            stored,
+            (
+                name,
+                "guard".to_string(),
+                true,
+                "approved".to_string(),
+                true
+            )
+        );
+
+        assert_eq!(
+            client
+                .put(&guard_url)
+                .bearer_auth(&supervisor_token)
+                .json(&json!({"fullName": "Fictional supervised profile"}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .put(endpoint(&supervisor))
+                .bearer_auth(&owner_token)
+                .json(&json!({"fullName": "Fictional staff profile"}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+
+        let disposable = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+        let disposable_url = endpoint(&disposable);
+        assert_eq!(
+            client.delete(&disposable_url).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for token in [&guard_token, &supervisor_token] {
+            assert_eq!(
+                client
+                    .delete(&disposable_url)
+                    .bearer_auth(token)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        for target in [&admin, &owner] {
+            assert_eq!(
+                client
+                    .delete(endpoint(target))
+                    .bearer_auth(&admin_token)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let still_present: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                .bind(&disposable)
+                .fetch_one(&db)
+                .await?;
+        assert!(still_present);
+        assert_eq!(
+            client
+                .delete(&disposable_url)
+                .bearer_auth(&admin_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .delete(&disposable_url)
+                .bearer_auth(&admin_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let still_present: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                .bind(&disposable)
+                .fetch_one(&db)
+                .await?;
+        assert!(!still_present);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guard_approval_is_role_scoped_and_rolls_back_when_notifications_or_audit_fail(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
