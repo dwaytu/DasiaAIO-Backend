@@ -1740,7 +1740,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .route_layer(axum_middleware::from_fn_with_state(
                     db.clone(),
-                    middleware::audit::audit_write_requests,
+                    middleware::audit::audit_failed_write_requests,
                 )),
         )
         .route(
@@ -1751,7 +1751,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .route_layer(axum_middleware::from_fn_with_state(
                     db.clone(),
-                    middleware::audit::audit_write_requests,
+                    middleware::audit::audit_failed_write_requests,
                 )),
         )
         .route(
@@ -1762,7 +1762,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .route_layer(axum_middleware::from_fn_with_state(
                     db.clone(),
-                    middleware::audit::audit_write_requests,
+                    middleware::audit::audit_failed_write_requests,
                 )),
         )
         .route(
@@ -1773,7 +1773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .route_layer(axum_middleware::from_fn_with_state(
                     db.clone(),
-                    middleware::audit::audit_write_requests,
+                    middleware::audit::audit_failed_write_requests,
                 )),
         )
         .route(

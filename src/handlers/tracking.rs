@@ -9,7 +9,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -2441,6 +2441,42 @@ pub async fn get_client_sites(
     Ok(Json(json!({ "sites": payload })))
 }
 
+fn client_site_write_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Client site write failed: {error}"))
+}
+
+async fn audit_client_site_write(
+    transaction: &mut Transaction<'_, Postgres>,
+    headers: &HeaderMap,
+    actor_id: &str,
+    site_id: &str,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+) -> AppResult<()> {
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    sqlx::query(
+        r#"INSERT INTO audit_logs (
+               id, actor_user_id, action_key, entity_type, entity_id, result,
+               reason, source_ip, user_agent, metadata, created_at
+           ) VALUES ($1, $2, $3, 'client_site', $4, 'success', $5, $6, $7, $8, clock_timestamp())"#,
+    )
+    .bind(utils::generate_id())
+    .bind(actor_id)
+    .bind(format!("{method} {path}"))
+    .bind(site_id)
+    .bind(format!("HTTP {}", status.as_u16()))
+    .bind(utils::extract_requester(headers))
+    .bind(user_agent)
+    .bind(json!({ "status": status.as_u16(), "path": path, "method": method }))
+    .execute(&mut **transaction)
+    .await
+    .map_err(client_site_write_error)?;
+    Ok(())
+}
+
 pub async fn create_client_site(
     State(db): State<Arc<PgPool>>,
     headers: HeaderMap,
@@ -2455,6 +2491,7 @@ pub async fn create_client_site(
     validate_coordinates(payload.latitude, payload.longitude)?;
 
     let site_id = utils::generate_id();
+    let mut transaction = db.begin().await.map_err(client_site_write_error)?;
 
     sqlx::query(
         r#"INSERT INTO client_sites (id, name, address, latitude, longitude, is_active, created_by)
@@ -2467,9 +2504,24 @@ pub async fn create_client_site(
     .bind(payload.longitude)
     .bind(payload.is_active.unwrap_or(true))
     .bind(&claims.sub)
-    .execute(db.as_ref())
+    .execute(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create client site: {}", e)))?;
+
+    audit_client_site_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        &site_id,
+        "POST",
+        "/api/tracking/client-sites",
+        StatusCode::CREATED,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(client_site_write_error)?;
 
     publish_tracking_event("client_site_created");
 
@@ -2548,6 +2600,16 @@ pub async fn create_client_site_with_geofence(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create site check-in area: {}", e)))?;
 
+    audit_client_site_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        &site_id,
+        "POST",
+        "/api/tracking/client-sites/with-geofence",
+        StatusCode::CREATED,
+    )
+    .await?;
     transaction
         .commit()
         .await
@@ -2572,7 +2634,7 @@ pub async fn update_client_site(
     Path(site_id): Path<String>,
     Json(payload): Json<UpsertClientSiteRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let _claims = utils::require_min_role(&headers, "supervisor")?;
+    let claims = utils::require_min_role(&headers, "supervisor")?;
 
     if payload.name.trim().is_empty() {
         return Err(AppError::BadRequest("Site name is required".to_string()));
@@ -2580,6 +2642,7 @@ pub async fn update_client_site(
 
     validate_coordinates(payload.latitude, payload.longitude)?;
 
+    let mut transaction = db.begin().await.map_err(client_site_write_error)?;
     let updated = sqlx::query(
         r#"UPDATE client_sites
            SET name = $1,
@@ -2596,13 +2659,28 @@ pub async fn update_client_site(
     .bind(payload.longitude)
     .bind(payload.is_active.unwrap_or(true))
     .bind(&site_id)
-    .execute(db.as_ref())
+    .execute(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to update client site: {}", e)))?;
 
     if updated.rows_affected() == 0 {
         return Err(AppError::NotFound("Client site not found".to_string()));
     }
+
+    audit_client_site_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        &site_id,
+        "PUT",
+        &format!("/api/tracking/client-sites/{site_id}"),
+        StatusCode::OK,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(client_site_write_error)?;
 
     publish_tracking_event("client_site_updated");
 
@@ -2617,17 +2695,33 @@ pub async fn delete_client_site(
     headers: HeaderMap,
     Path(site_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let _claims = utils::require_min_role(&headers, "supervisor")?;
+    let claims = utils::require_min_role(&headers, "supervisor")?;
+    let mut transaction = db.begin().await.map_err(client_site_write_error)?;
 
     let deleted = sqlx::query("DELETE FROM client_sites WHERE id = $1")
         .bind(&site_id)
-        .execute(db.as_ref())
+        .execute(&mut *transaction)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to delete client site: {}", e)))?;
 
     if deleted.rows_affected() == 0 {
         return Err(AppError::NotFound("Client site not found".to_string()));
     }
+
+    audit_client_site_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        &site_id,
+        "DELETE",
+        &format!("/api/tracking/client-sites/{site_id}"),
+        StatusCode::OK,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(client_site_write_error)?;
 
     publish_tracking_event("client_site_deleted");
 

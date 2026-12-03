@@ -2604,14 +2604,127 @@ async fn client_site_setup_and_edits_require_staff_and_preserve_rejected_state(
         }));
 
     let successful_writes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_logs WHERE actor_user_id = $1 AND result = 'success' AND action_key IN ($2, $3)",
+        "SELECT COUNT(*) FROM audit_logs WHERE actor_user_id = $1 AND result = 'success' AND action_key IN ($2, $3) AND entity_type = 'client_site' AND entity_id = $4",
     )
     .bind(&supervisor_id)
     .bind("POST /api/tracking/client-sites/with-geofence")
     .bind(format!("PUT /api/tracking/client-sites/{site_id}"))
+    .bind(site_id)
     .fetch_one(&db)
     .await?;
     assert_eq!(successful_writes, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_site_writes_rollback_if_the_success_audit_is_rejected(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let token = build_token("supervisor", &supervisor_id);
+    let client = Client::new();
+    let sites = format!("{base_url}/api/tracking/client-sites");
+    let combined = format!("{sites}/with-geofence");
+    let name = format!("Audit rollback fixture {}", Uuid::new_v4());
+    let baseline = json!({
+        "name": name, "latitude": 0.0, "longitude": 0.0, "geofenceRadiusKm": 0.5
+    });
+    let created = client
+        .post(&combined)
+        .bearer_auth(&token)
+        .json(&baseline)
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await?;
+    let site_id = created["siteId"].as_str().expect("site ID");
+    let zone_id = created["zoneId"].as_str().expect("zone ID");
+    let site = format!("{sites}/{site_id}");
+    let replacement_name = format!("{name} changed");
+    let edit = json!({"name": replacement_name, "latitude": 1.0, "longitude": 1.0});
+    let rejected_setup = json!({
+        "name": replacement_name, "latitude": 1.0, "longitude": 1.0, "geofenceRadiusKm": 0.25
+    });
+
+    sqlx::query(
+        "ALTER TABLE audit_logs ADD CONSTRAINT client_site_fixture_reject_success
+         CHECK (entity_type <> 'client_site' OR result <> 'success') NOT VALID",
+    )
+    .execute(&db)
+    .await?;
+    let rejected = [
+        client
+            .post(&sites)
+            .bearer_auth(&token)
+            .json(&edit)
+            .send()
+            .await,
+        client
+            .post(&combined)
+            .bearer_auth(&token)
+            .json(&rejected_setup)
+            .send()
+            .await,
+        client
+            .put(&site)
+            .bearer_auth(&token)
+            .json(&edit)
+            .send()
+            .await,
+        client.delete(&site).bearer_auth(&token).send().await,
+    ];
+    sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT client_site_fixture_reject_success")
+        .execute(&db)
+        .await?;
+    for result in rejected {
+        assert_eq!(result?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    let stored: (String, f64, f64) =
+        sqlx::query_as("SELECT name, latitude, longitude FROM client_sites WHERE id = $1")
+            .bind(site_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(stored, (name, 0.0, 0.0));
+    let sites_added: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_sites WHERE name = $1")
+        .bind(&replacement_name)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(sites_added, 0);
+    let retained_zones: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM site_geofences WHERE created_by = $1")
+            .bind(&supervisor_id)
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(retained_zones, [zone_id]);
+
+    assert_eq!(
+        client
+            .delete(&site)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action_key FROM audit_logs WHERE actor_user_id = $1 AND entity_type = 'client_site'
+         AND entity_id = $2 AND result = 'success' ORDER BY created_at",
+    )
+    .bind(&supervisor_id)
+    .bind(site_id)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        audit,
+        [
+            "POST /api/tracking/client-sites/with-geofence".to_string(),
+            format!("DELETE /api/tracking/client-sites/{site_id}"),
+        ]
+    );
     Ok(())
 }
 
