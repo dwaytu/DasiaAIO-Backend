@@ -74,6 +74,18 @@ pub async fn audit_write_requests(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    audit_write(db.as_ref(), req, next, false).await
+}
+
+pub async fn audit_failed_write_requests(
+    State(db): State<Arc<PgPool>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    audit_write(db.as_ref(), req, next, true).await
+}
+
+async fn audit_write(db: &PgPool, req: Request<Body>, next: Next, failures_only: bool) -> Response {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
 
@@ -95,8 +107,8 @@ pub async fn audit_write_requests(
 
     let response = next.run(req).await;
 
-    if is_write {
-        let status_code = response.status().as_u16();
+    let status_code = response.status().as_u16();
+    if is_write && (!failures_only || status_code >= 400) {
         let result = if status_code < 400 {
             "success"
         } else {
@@ -136,7 +148,7 @@ pub async fn audit_write_requests(
             "path": path,
             "method": method,
         }))
-        .execute(db.as_ref())
+        .execute(db)
         .await
         {
             tracing::error!(

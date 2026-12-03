@@ -3,8 +3,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use serde_json::json;
-use sqlx::PgPool;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 
 use crate::{
@@ -33,6 +33,39 @@ fn normalize_status(status: &str) -> AppResult<String> {
     }
 }
 
+async fn record_incident_audit(
+    tx: &mut Transaction<'_, Postgres>,
+    headers: &HeaderMap,
+    actor: &str,
+    incident: &str,
+    action: &str,
+    metadata: Value,
+) -> AppResult<()> {
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    let reason = metadata["status"]
+        .as_u64()
+        .map(|status| format!("HTTP {status}"));
+    sqlx::query(
+        r#"INSERT INTO audit_logs
+               (id, actor_user_id, action_key, entity_type, entity_id, result, reason, source_ip, user_agent, metadata)
+           VALUES ($1, $2, $3, 'incidents', $4, 'success', $5, $6, $7, $8)"#,
+    )
+    .bind(utils::generate_id())
+    .bind(actor)
+    .bind(action)
+    .bind(incident)
+    .bind(reason)
+    .bind(utils::extract_requester(headers))
+    .bind(user_agent)
+    .bind(metadata)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Failed to audit incident write: {e}")))?;
+    Ok(())
+}
+
 pub async fn create_incident(
     State(db): State<Arc<PgPool>>,
     headers: HeaderMap,
@@ -58,6 +91,10 @@ pub async fn create_incident(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let incident_id = utils::generate_id();
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
     sqlx::query(
         r#"INSERT INTO incidents (
@@ -70,10 +107,23 @@ pub async fn create_incident(
     .bind(payload.location.trim())
     .bind(site_name)
     .bind(&claims.sub)
-    .bind(priority)
-    .execute(db.as_ref())
+    .bind(&priority)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create incident: {}", e)))?;
+
+    record_incident_audit(
+        &mut tx,
+        &headers,
+        &claims.sub,
+        &incident_id,
+        "POST /api/incidents",
+        json!({"status": 201, "priority": priority}),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
     Ok((
         StatusCode::CREATED,
@@ -291,23 +341,43 @@ pub async fn update_incident_status(
     Path(incident_id): Path<String>,
     Json(payload): Json<UpdateIncidentStatusRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let _claims = utils::require_min_role(&headers, "supervisor")?;
+    let claims = utils::require_min_role(&headers, "supervisor")?;
     let status = normalize_status(&payload.status)?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+    let previous_status =
+        sqlx::query_scalar::<_, String>("SELECT status FROM incidents WHERE id = $1 FOR UPDATE")
+            .bind(&incident_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| AppError::DatabaseError(e.to_string()))?
+            .ok_or_else(|| AppError::NotFound("Incident not found".to_string()))?;
 
-    let result = sqlx::query(
+    sqlx::query(
         r#"UPDATE incidents
            SET status = $1, updated_at = CURRENT_TIMESTAMP
            WHERE id = $2"#,
     )
-    .bind(status)
+    .bind(&status)
     .bind(&incident_id)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to update incident status: {}", e)))?;
 
-    if result.rows_affected() == 0 {
-        return Err(AppError::NotFound("Incident not found".to_string()));
-    }
+    record_incident_audit(
+        &mut tx,
+        &headers,
+        &claims.sub,
+        &incident_id,
+        &format!("PATCH /api/incidents/{incident_id}/status"),
+        json!({"status": 200, "previousStatus": previous_status, "incidentStatus": status}),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
     Ok(Json(json!({
         "message": "Incident status updated",

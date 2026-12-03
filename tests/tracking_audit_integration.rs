@@ -70,6 +70,123 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn incident_visibility_and_audit_writes_follow_role_and_transaction_boundaries(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let supervisor_token = build_token("supervisor", &supervisor);
+    let incidents = format!("{url}/api/incidents");
+    let create = |priority| {
+        client
+            .post(&incidents)
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "title": "Fictional incident", "description": "Fictional description",
+                "location": "Fictional site", "priority": priority
+            }))
+    };
+    let created = create("medium").send().await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let id = created["incidentId"]
+        .as_str()
+        .ok_or("missing fixture incident id")?;
+
+    for path in [incidents.clone(), format!("{incidents}/active")] {
+        for (token, visible) in [
+            (&owner_token, true),
+            (&other_token, false),
+            (&supervisor_token, true),
+        ] {
+            let response = client.get(&path).bearer_auth(token).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let data = response_json(response).await;
+            let listed = data["incidents"]
+                .as_array()
+                .ok_or("missing fixture incidents")?;
+            assert_eq!(listed.iter().any(|entry| entry["id"] == id), visible);
+        }
+    }
+    let update = |token: &str, status: &str| {
+        client
+            .patch(format!("{incidents}/{id}/status"))
+            .bearer_auth(token)
+            .json(&json!({ "status": status }))
+    };
+    assert_eq!(
+        update(&other_token, "investigating").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        update(&supervisor_token, "unknown").send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        update(&supervisor_token, "investigating")
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    // Trigger a database rejection of successful audit inserts in this isolated fixture only.
+    sqlx::query(
+        r#"ALTER TABLE audit_logs ADD CONSTRAINT incident_fixture_reject_audit
+           CHECK (entity_type <> 'incidents' OR result <> 'success' OR
+                  COALESCE(metadata->>'priority', '') <> 'critical' AND
+                  COALESCE(metadata->>'incidentStatus', '') <> 'resolved') NOT VALID"#,
+    )
+    .execute(&db)
+    .await?;
+    let rejected_create = create("critical").send().await;
+    let rejected_update = update(&supervisor_token, "resolved").send().await;
+    sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT incident_fixture_reject_audit")
+        .execute(&db)
+        .await?;
+    assert_eq!(rejected_create?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(rejected_update?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let state = sqlx::query_as::<_, (String, i64)>(
+        "SELECT status, (SELECT COUNT(*) FROM incidents WHERE reported_by = $2) FROM incidents WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&owner)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(state, ("investigating".into(), 1));
+    let audit_rows = sqlx::query_as::<_, (String, String, Value)>(
+        "SELECT actor_user_id, action_key, metadata FROM audit_logs WHERE entity_type = 'incidents' AND entity_id = $1 AND result = 'success' ORDER BY created_at",
+    )
+    .bind(id)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        audit_rows,
+        [
+            (
+                owner,
+                "POST /api/incidents".into(),
+                json!({"status": 201, "priority": "medium"})
+            ),
+            (
+                supervisor,
+                format!("PATCH /api/incidents/{id}/status"),
+                json!({"status": 200, "previousStatus": "open", "incidentStatus": "investigating"})
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn support_tickets_and_feedback_enforce_recipient_and_reviewer_roles(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
