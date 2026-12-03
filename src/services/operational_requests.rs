@@ -276,6 +276,60 @@ async fn insert_event(
     Ok(())
 }
 
+async fn validate_request_context(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester_id: &str,
+    requester_role: &str,
+    shift_id: Option<&str>,
+    client_site_id: Option<&str>,
+) -> AppResult<()> {
+    let full_access = utils::role_rank(requester_role).unwrap_or_default() >= 3;
+    let shift_site = if let Some(shift_id) = shift_id {
+        Some(
+            sqlx::query_scalar::<_, String>(
+                "SELECT client_site FROM shifts WHERE id = $1 AND ($2 OR guard_id = $3) FOR SHARE",
+            )
+            .bind(shift_id)
+            .bind(full_access)
+            .bind(requester_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Request shift lookup failed: {e}")))?
+            .ok_or_else(|| AppError::NotFound("Related shift not found".to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let Some(client_site_id) = client_site_id else {
+        return Ok(());
+    };
+    let site = sqlx::query_scalar::<_, String>(
+        r#"SELECT cs.name FROM client_sites cs
+           WHERE cs.id = $1 AND ($2 OR (
+               NOT EXISTS (SELECT 1 FROM client_sites other WHERE other.name = cs.name AND other.id <> cs.id)
+               AND EXISTS (
+                   SELECT 1 FROM shifts s WHERE s.guard_id = $3 AND s.client_site = cs.name
+                   FOR SHARE
+               )
+           )) FOR SHARE OF cs"#,
+    )
+    .bind(client_site_id)
+    .bind(full_access)
+    .bind(requester_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Request site lookup failed: {e}")))?
+    .ok_or_else(|| AppError::NotFound("Related client site not found".to_string()))?;
+
+    if shift_site.is_some_and(|shift_site| shift_site != site) {
+        return Err(AppError::BadRequest(
+            "The related shift must match the client site".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn notify_user(
     transaction: &mut Transaction<'_, Postgres>,
     user_id: &str,
@@ -394,6 +448,15 @@ pub async fn create_request(
     let mut transaction = pool.begin().await.map_err(|e| {
         AppError::DatabaseError(format!("Failed to start request transaction: {}", e))
     })?;
+
+    validate_request_context(
+        &mut transaction,
+        requester_id,
+        requester_role,
+        shift_id.as_deref(),
+        client_site_id.as_deref(),
+    )
+    .await?;
 
     sqlx::query(
         r#"INSERT INTO operational_requests
@@ -737,9 +800,13 @@ async fn transition_request(
 
     let row = sqlx::query(
         r#"SELECT requester_id, request_type, status, resource_type, resource_id, subject
-           FROM operational_requests WHERE id = $1 FOR UPDATE"#,
+           FROM operational_requests
+           WHERE id = $1 AND ($2 OR (requester_id = $3 AND archived_at IS NULL))
+           FOR UPDATE"#,
     )
     .bind(request_id)
+    .bind(role_rank >= 3)
+    .bind(actor_id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to lock request: {}", e)))?
@@ -1005,20 +1072,15 @@ pub async fn resubmit_request(
     })?;
 
     let row = sqlx::query(
-        "SELECT requester_id, status, request_type FROM operational_requests WHERE id = $1 FOR UPDATE",
+        "SELECT status, request_type FROM operational_requests WHERE id = $1 AND requester_id = $2 AND archived_at IS NULL FOR UPDATE",
     )
     .bind(request_id)
+    .bind(actor_id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to lock request: {}", e)))?
     .ok_or_else(|| AppError::NotFound("Operational request not found".to_string()))?;
-    let requester_id: String = row.get("requester_id");
     let from_status: String = row.get("status");
-    if requester_id != actor_id {
-        return Err(AppError::Forbidden(
-            "Only the requester can resubmit this request".to_string(),
-        ));
-    }
     if from_status != "needs_correction" {
         return Err(AppError::Conflict(
             "Only a request returned for correction can be resubmitted".to_string(),

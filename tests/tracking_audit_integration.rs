@@ -70,6 +70,287 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn support_tickets_and_feedback_enforce_recipient_and_reviewer_roles(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let admin = create_fixture_user(&db, "admin", "unused-fixture-password").await?;
+    let superadmin = create_fixture_user(&db, "superadmin", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let supervisor_token = build_token("supervisor", &supervisor);
+    let admin_token = build_token("admin", &admin);
+    let superadmin_token = build_token("superadmin", &superadmin);
+
+    let ticket_path = format!("{url}/api/support-tickets");
+    let create = |token: &str| {
+        client.post(&ticket_path).bearer_auth(token).json(&json!({
+            "guardId": owner, "subject": "Fictional support question", "message": "Fixture data"
+        }))
+    };
+    assert_eq!(
+        create(&other_token).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM support_tickets WHERE guard_id = $1")
+            .bind(&owner)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(count, 0);
+    assert_eq!(
+        create(&owner_token).send().await?.status(),
+        StatusCode::CREATED
+    );
+    let tickets = |token: &str| {
+        client
+            .get(format!("{ticket_path}/{owner}"))
+            .bearer_auth(token)
+    };
+    assert_eq!(
+        tickets(&other_token).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for token in [&owner_token, &supervisor_token] {
+        let response = tickets(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["total"], 1);
+    }
+
+    let feedback_path = format!("{url}/api/feedback");
+    let feedback = |rating| {
+        client
+            .post(&feedback_path)
+            .bearer_auth(&owner_token)
+            .json(&json!({ "rating": rating, "comments": "Fictional feedback", "user_id": other }))
+    };
+    assert_eq!(feedback(6).send().await?.status(), StatusCode::BAD_REQUEST);
+    let submitted = feedback(4).send().await?;
+    assert_eq!(submitted.status(), StatusCode::OK);
+    assert_eq!(response_json(submitted).await["user_id"], owner);
+    assert_eq!(feedback(5).send().await?.status(), StatusCode::CONFLICT);
+    let stored = sqlx::query_as::<_, (String, i32)>(
+        "SELECT user_id, rating FROM feedback WHERE user_id IN ($1, $2)",
+    )
+    .bind(&owner)
+    .bind(&other)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(stored, [(owner.clone(), 4)]);
+    for (token, submitted) in [(&owner_token, true), (&other_token, false)] {
+        let status = client
+            .get(format!("{feedback_path}/status"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(status.status(), StatusCode::OK);
+        assert_eq!(response_json(status).await["has_submitted"], submitted);
+    }
+    for token in [&owner_token, &supervisor_token, &admin_token] {
+        assert_eq!(
+            client
+                .get(&feedback_path)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        client
+            .get(&feedback_path)
+            .bearer_auth(superadmin_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_request_context_and_mutation_follow_requester_scope(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let administrator = create_fixture_user(&db, "admin", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let administrator_token = build_token("admin", &administrator);
+
+    let mut contexts = Vec::new();
+    for guard in [&owner, &owner, &other] {
+        let site_id = Uuid::new_v4().to_string();
+        let shift_id = Uuid::new_v4().to_string();
+        let site_name = format!("Fictional fixture site {site_id}");
+        sqlx::query(
+            "INSERT INTO client_sites (id, name, latitude, longitude) VALUES ($1, $2, 0, 0)",
+        )
+        .bind(&site_id)
+        .bind(&site_name)
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO shifts (id, guard_id, start_time, end_time, client_site) VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '1 hour', $3)",
+        )
+        .bind(&shift_id)
+        .bind(guard)
+        .bind(&site_name)
+        .execute(&db)
+        .await?;
+        contexts.push((site_id, shift_id));
+    }
+
+    let create = |shift: Option<&str>, site: Option<&str>| {
+        client
+            .post(format!("{url}/api/operational-requests"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "requestType": "service", "subject": "Fictional shift inquiry",
+                "reason": "Fixture service request", "shiftId": shift, "clientSiteId": site
+            }))
+    };
+    for (shift, site, expected) in [
+        (Some(contexts[2].1.as_str()), None, StatusCode::NOT_FOUND),
+        (None, Some(contexts[2].0.as_str()), StatusCode::NOT_FOUND),
+        (
+            Some(contexts[0].1.as_str()),
+            Some(contexts[1].0.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(create(shift, site).send().await?.status(), expected);
+    }
+    let counts = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT (SELECT COUNT(*) FROM operational_requests WHERE requester_id = $1), (SELECT COUNT(*) FROM operational_request_events WHERE actor_user_id = $1)",
+    )
+    .bind(&owner)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(counts, (0, 0));
+
+    let created = create(Some(&contexts[0].1), Some(&contexts[0].0))
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    let id = created["request"]["id"]
+        .as_str()
+        .ok_or("missing request id")?;
+    assert_eq!(created["request"]["shiftId"], contexts[0].1);
+    assert_eq!(created["request"]["clientSiteId"], contexts[0].0);
+
+    let duplicate_site = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO client_sites (id, name, latitude, longitude) SELECT $1, name, latitude, longitude FROM client_sites WHERE id = $2",
+    )
+    .bind(&duplicate_site)
+    .bind(&contexts[0].0)
+    .execute(&db)
+    .await?;
+    assert_eq!(
+        create(Some(&contexts[0].1), Some(&duplicate_site))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let item = format!("{url}/api/operational-requests/{id}");
+    for path in [item.clone(), format!("{item}/events")] {
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&other_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&owner_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let other_list = response_json(
+        client
+            .get(format!("{url}/api/operational-requests"))
+            .bearer_auth(&other_token)
+            .send()
+            .await?,
+    )
+    .await;
+    assert_eq!(other_list["total"], 0);
+    assert_eq!(
+        client
+            .post(format!("{item}/cancel"))
+            .bearer_auth(&other_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let correction = client
+        .post(format!("{item}/return-for-correction"))
+        .bearer_auth(administrator_token)
+        .json(&json!({ "reason": "Please add the fixture details" }))
+        .send()
+        .await?;
+    assert_eq!(correction.status(), StatusCode::OK);
+
+    let resubmit =
+        |token: &str| {
+            client.post(format!("{item}/resubmit")).bearer_auth(token)
+        .json(&json!({ "subject": "Updated fixture inquiry", "reason": "Added fixture details" }))
+        };
+    assert_eq!(
+        resubmit(&other_token).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let before = sqlx::query_as::<_, (String, i64)>(
+        "SELECT status, (SELECT COUNT(*) FROM operational_request_events WHERE request_id = $1) FROM operational_requests WHERE id = $1",
+    ).bind(id).fetch_one(&db).await?;
+    assert_eq!(before, ("needs_correction".into(), 2));
+    assert_eq!(
+        resubmit(&owner_token).send().await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{item}/cancel"))
+            .bearer_auth(owner_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let after = sqlx::query_as::<_, (String, i64)>(
+        "SELECT status, (SELECT COUNT(*) FROM operational_request_events WHERE request_id = $1) FROM operational_requests WHERE id = $1",
+    ).bind(id).fetch_one(&db).await?;
+    assert_eq!(after, ("cancelled".into(), 4));
+    Ok(())
+}
+
+#[tokio::test]
 async fn notification_inbox_preserves_recipient_state_across_role_boundaries(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
