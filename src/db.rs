@@ -1,6 +1,14 @@
 use crate::error::{AppError, AppResult};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
+async fn ensure_support_ticket_schema(pool: &PgPool) -> AppResult<()> {
+    sqlx::raw_sql(include_str!("../migrations/add_support_tickets.sql"))
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Failed to migrate support tickets: {e}")))?;
+    Ok(())
+}
+
 pub async fn init_db_pool(
     database_url: &str,
     max_connections: u32,
@@ -1569,26 +1577,7 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
         ))
     })?;
 
-    // Create support_tickets table
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS support_tickets (
-            id VARCHAR(36) PRIMARY KEY,
-            guard_id VARCHAR(36) NOT NULL,
-            subject VARCHAR(255) NOT NULL,
-            message TEXT NOT NULL,
-            status VARCHAR(50) NOT NULL DEFAULT 'open',
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (guard_id) REFERENCES users(id) ON DELETE CASCADE
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .map_err(|e| {
-        AppError::DatabaseError(format!("Failed to create support_tickets table: {}", e))
-    })?;
+    ensure_support_ticket_schema(pool).await?;
 
     // ── Schema migrations for existing databases ──────────────────────────────
     // Add columns that may be missing from DBs created before these schema updates.
@@ -2617,4 +2606,78 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     crate::services::attendance_policy::migrate(pool).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_support_ticket_schema, PgPool};
+
+    #[ignore = "requires isolated PostgreSQL"]
+    #[sqlx::test(migrations = false)]
+    async fn legacy_support_ticket_migration_preserves_ownership_and_contents(pool: PgPool) {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE users (id VARCHAR(36) PRIMARY KEY);
+            INSERT INTO users (id) VALUES ('fixture-guard');
+            CREATE TABLE support_tickets (
+                id VARCHAR(255) PRIMARY KEY,
+                user_id VARCHAR(255) REFERENCES users(id) ON DELETE CASCADE,
+                title VARCHAR(255) NOT NULL,
+                description TEXT NOT NULL,
+                category VARCHAR(50) NOT NULL DEFAULT 'bug',
+                status VARCHAR(20) NOT NULL DEFAULT 'open',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX idx_support_tickets_user_id ON support_tickets(user_id);
+            INSERT INTO support_tickets (id, user_id, title, description, category)
+            VALUES ('fixture-ticket', 'fixture-guard', 'Fixture subject', 'Fixture message', 'question');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy ticket fixture");
+
+        ensure_support_ticket_schema(&pool)
+            .await
+            .expect("migrate legacy schema");
+        ensure_support_ticket_schema(&pool)
+            .await
+            .expect("repeat schema migration");
+
+        let existing = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT guard_id, subject, message, category FROM support_tickets WHERE id = $1",
+        )
+        .bind("fixture-ticket")
+        .fetch_one(&pool)
+        .await
+        .expect("preserved ticket");
+        assert_eq!(
+            existing,
+            (
+                "fixture-guard".into(),
+                "Fixture subject".into(),
+                "Fixture message".into(),
+                "question".into()
+            )
+        );
+
+        let invalid_owner = sqlx::query(
+            "INSERT INTO support_tickets (id, guard_id, subject, message) VALUES ($1, $2, $3, $4)",
+        )
+        .bind("invalid-fixture-ticket")
+        .bind("missing-fixture-guard")
+        .bind("Fixture subject")
+        .bind("Fixture message")
+        .execute(&pool)
+        .await
+        .expect_err("legacy foreign key must still apply");
+        assert_eq!(
+            invalid_owner
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23503")
+        );
+    }
 }

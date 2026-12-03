@@ -35,4 +35,5 @@ README.md
 # Local scripts / test data
 *.ps1
 *.sql
+!migrations/add_support_tickets.sql
 *.js

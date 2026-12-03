@@ -59,7 +59,9 @@ jobs:
           RUN_INTEGRATION_TESTS: 'true'
           INTEGRATION_BASE_URL: http://127.0.0.1:5000
           INTEGRATION_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sentinel_ci_fixture
-        run: cargo test --locked --test tracking_audit_integration --test tracking_release_blocker_integration -- --test-threads=1
+        run: |
+          cargo test --locked --test tracking_audit_integration --test tracking_release_blocker_integration -- --test-threads=1
+          DATABASE_URL="$INTEGRATION_DATABASE_URL" cargo test --locked --bin server legacy_support_ticket_migration_preserves_ownership_and_contents -- --ignored
 
       - name: Check backend runtime packages for fixable severe advisories
         shell: bash

@@ -13,6 +13,7 @@ RUN apt-get update && \
 COPY Cargo.toml .
 COPY Cargo.lock .
 COPY src ./src
+COPY migrations/add_support_tickets.sql ./migrations/add_support_tickets.sql
 
 # Build resilience for flaky networks (common in remote CI/deploy builds)
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
