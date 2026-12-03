@@ -5,6 +5,7 @@
 //! so provider failures never roll back approvals, schedules, or incidents.
 
 use chrono::{DateTime, Utc};
+use reqwest::Url;
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use std::{sync::Arc, time::Duration};
@@ -17,6 +18,33 @@ const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const RETRY_INTERVAL: &str = "15 minutes";
 const LOOKBACK_INTERVAL: &str = "7 days";
 const MAX_BATCH_SIZE: i64 = 50;
+
+pub(crate) fn validate_push_endpoint(raw: &str) -> Option<Url> {
+    if raw.len() > 4096 || raw.chars().any(char::is_whitespace) || raw.contains('\\') {
+        return None;
+    }
+
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() == "/"
+    {
+        return None;
+    }
+
+    let domain = url.domain()?;
+    let supported = match domain {
+        "fcm.googleapis.com" => {
+            url.path().starts_with("/wp/") || url.path().starts_with("/fcm/send/")
+        }
+        "updates.push.services.mozilla.com" => true,
+        _ => domain.ends_with(".push.apple.com") || domain.ends_with(".notify.windows.com"),
+    };
+    supported.then_some(url)
+}
 
 #[derive(Debug)]
 struct PendingNotification {
@@ -308,11 +336,16 @@ async fn send_push(
     .map_err(|error| format!("failed to encode push payload: {error}"))?;
 
     let mut delivered = 0usize;
+    let mut skipped = 0usize;
     let mut failures = Vec::new();
     for subscription in subscriptions {
         let endpoint: String = subscription
             .try_get("endpoint")
             .map_err(|error| format!("invalid push endpoint: {error}"))?;
+        let Some(endpoint) = validate_push_endpoint(&endpoint) else {
+            skipped += 1;
+            continue;
+        };
         let p256dh: String = subscription
             .try_get("p256dh")
             .map_err(|error| format!("invalid push key: {error}"))?;
@@ -320,7 +353,8 @@ async fn send_push(
             .try_get("auth")
             .map_err(|error| format!("invalid push auth key: {error}"))?;
 
-        let info = SubscriptionInfo::new(endpoint, p256dh, auth);
+        // The locked Isahc transport does not follow redirects by default.
+        let info = SubscriptionInfo::new(endpoint.as_str(), p256dh.as_str(), auth.as_str());
         let mut signature_builder = VapidSignatureBuilder::from_base64(&config.private_key, &info)
             .map_err(|error| format!("invalid VAPID private key: {error:?}"))?;
         signature_builder.add_claim("sub", config.subject.as_str());
@@ -347,7 +381,14 @@ async fn send_push(
         }
     }
 
-    if delivered > 0 {
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "Ignored stored Web Push subscriptions for unsupported endpoints"
+        );
+    }
+
+    if delivered > 0 || failures.is_empty() {
         if !failures.is_empty() {
             tracing::warn!(
                 notification_id = %notification.id,
@@ -415,7 +456,39 @@ fn escape_html(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_html;
+    use super::{escape_html, validate_push_endpoint};
+
+    #[test]
+    fn web_push_accepts_supported_provider_urls() {
+        for url in [
+            "https://fcm.googleapis.com/wp/fixture",
+            "https://fcm.googleapis.com/fcm/send/fixture",
+            "https://updates.push.services.mozilla.com/wpush/v2/fixture",
+            "https://web.push.apple.com/QHfixture",
+            "https://wns2-par02p.notify.windows.com/w/?fixture",
+        ] {
+            assert!(validate_push_endpoint(url).is_some(), "{url}");
+        }
+    }
+
+    #[test]
+    fn web_push_rejects_urls_outside_the_delivery_policy() {
+        for url in [
+            "https://example.test/push/fixture",
+            "https://fcm.googleapis.com.example.test/wp/fixture",
+            "http://fcm.googleapis.com/wp/fixture",
+            "https://fcm.googleapis.com/wp/fixture#fragment",
+            "https://fcm.googleapis.com/",
+            "https://fcm.googleapis.com/v1/projects/example",
+        ] {
+            assert!(validate_push_endpoint(url).is_none(), "{url}");
+        }
+
+        let mut alternate_port = validate_push_endpoint("https://fcm.googleapis.com/wp/fixture")
+            .expect("canonical provider endpoint");
+        alternate_port.set_port(Some(8443)).expect("valid port");
+        assert!(validate_push_endpoint(alternate_port.as_str()).is_none());
+    }
 
     #[test]
     fn email_content_escapes_untrusted_notification_text() {

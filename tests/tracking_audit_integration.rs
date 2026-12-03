@@ -1,12 +1,15 @@
 use chrono::{Duration, Utc};
 use jsonwebtoken::{encode, EncodingKey, Header};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::PgPool;
 use std::env;
 use uuid::Uuid;
+
+mod common;
+use common::{connect_fixture, integration_enabled};
 
 #[derive(Debug, Serialize)]
 struct Claims {
@@ -16,41 +19,6 @@ struct Claims {
     legal_consent_accepted: bool,
     exp: i64,
     iat: i64,
-}
-
-fn integration_enabled() -> bool {
-    env::var("RUN_INTEGRATION_TESTS")
-        .map(|value| matches!(value.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
-async fn connect_fixture() -> Result<(String, PgPool), Box<dyn std::error::Error>> {
-    let base_url =
-        env::var("INTEGRATION_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:5000".to_string());
-    let database_url = env::var("INTEGRATION_DATABASE_URL")?;
-    let api = Url::parse(&base_url).map_err(|_| "Invalid fixture API URL")?;
-    let database = Url::parse(&database_url).map_err(|_| "Invalid fixture database URL")?;
-    let loopback = ["localhost", "127.0.0.1", "[::1]"];
-    let local_api = api
-        .host_str()
-        .is_some_and(|host| loopback.contains(&host) || host == "fixtures-api");
-    let local_database = database
-        .host_str()
-        .is_some_and(|host| loopback.contains(&host) || host == "fixtures-db");
-
-    if api.scheme() != "http"
-        || !local_api
-        || !local_database
-        || !database.path().ends_with("_fixture")
-    {
-        return Err("Use an isolated API and a local database ending in _fixture".into());
-    }
-
-    let db = PgPoolOptions::new()
-        .max_connections(3)
-        .connect(&database_url)
-        .await?;
-    Ok((base_url, db))
 }
 
 async fn create_fixture_user(
@@ -99,6 +67,174 @@ fn build_token(role: &str, subject: &str) -> String {
 
 async fn response_json(response: reqwest::Response) -> Value {
     response.json::<Value>().await.unwrap_or_else(|_| json!({}))
+}
+
+#[tokio::test]
+async fn notification_inbox_preserves_recipient_state_across_role_boundaries(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let supervisor = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let supervisor_token = build_token("supervisor", &supervisor);
+    let payload = json!({
+        "userId": owner,
+        "title": "Fixture notification",
+        "message": "A fictional inbox item",
+        "type": "info"
+    });
+    let create = |token: &str| {
+        client
+            .post(format!("{url}/api/notifications"))
+            .bearer_auth(token)
+            .json(&payload)
+    };
+    assert_eq!(
+        create(&other_token).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = create(&supervisor_token).send().await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let notification = response_json(created).await;
+    let id = notification["notificationId"]
+        .as_str()
+        .ok_or("missing notification id")?;
+
+    let inbox = format!("{url}/api/users/{owner}/notifications");
+    for path in [inbox.clone(), format!("{inbox}/unread-count")] {
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&other_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&owner_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let item = format!("{url}/api/notifications/{id}");
+    let read_status = || async {
+        sqlx::query_scalar::<_, bool>("SELECT read FROM notifications WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+    };
+    assert!(!read_status().await?);
+    for (path, expected_read) in [
+        (format!("{item}/read"), true),
+        (format!("{item}/unread"), false),
+        (format!("{inbox}/mark-all-read"), true),
+        (format!("{inbox}/mark-all-unread"), false),
+    ] {
+        let send = |token: &str| client.put(&path).bearer_auth(token);
+        assert_eq!(
+            send(&other_token).send().await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_ne!(read_status().await?, expected_read);
+        assert_eq!(send(&owner_token).send().await?.status(), StatusCode::OK);
+        assert_eq!(read_status().await?, expected_read);
+    }
+
+    assert_eq!(
+        client
+            .delete(item)
+            .bearer_auth(other_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!read_status().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_push_registration_is_recipient_owned_and_provider_scoped(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let mut accounts = Vec::new();
+    for role in ["guard", "supervisor", "admin", "superadmin"] {
+        let id = create_fixture_user(&db, role, "unused-fixture-password").await?;
+        let token = build_token(role, &id);
+        accounts.push((id, token));
+    }
+    let register = |token: &str, recipient: &str, endpoint: &str| {
+        client
+            .post(format!("{url}/api/notifications/push-subscribe"))
+            .bearer_auth(token)
+            .json(&json!({
+                "userId": recipient,
+                "subscription": {
+                    "endpoint": endpoint,
+                    "keys": { "p256dh": "fixture-public-key", "auth": "fixture-auth" }
+                }
+            }))
+    };
+
+    let supported_endpoint = format!("https://fcm.googleapis.com/wp/{}", Uuid::new_v4());
+    for (index, (id, token)) in accounts.iter().enumerate() {
+        let other = &accounts[(index + 1) % accounts.len()].0;
+        assert_eq!(
+            register(token, other, &supported_endpoint)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            register(token, id, "https://example.test/push/fixture")
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 OR user_id = $2",
+        )
+        .bind(id)
+        .bind(other)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(count, 0);
+    }
+
+    for (id, token) in &accounts {
+        let endpoint = format!("{supported_endpoint}/{id}");
+        for _ in 0..2 {
+            assert_eq!(
+                register(token, id, &endpoint).send().await?.status(),
+                StatusCode::CREATED
+            );
+        }
+        let stored = sqlx::query_scalar::<_, String>(
+            "SELECT endpoint FROM push_subscriptions WHERE user_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(stored, [endpoint]);
+    }
+    Ok(())
 }
 
 #[tokio::test]

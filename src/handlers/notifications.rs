@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::{
     error::{AppError, AppResult},
     models::{CreateNotificationRequest, Notification},
+    services::notification_delivery::validate_push_endpoint,
     utils,
 };
 
@@ -281,14 +282,21 @@ pub async fn push_subscribe(
     headers: HeaderMap,
     Json(payload): Json<PushSubscribeRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let _claims = utils::require_self_or_min_role(&headers, &payload.user_id, "guard")?;
+    let claims = utils::require_min_role(&headers, "guard")?;
+    if claims.sub != payload.user_id {
+        return Err(AppError::Forbidden(
+            "Push subscriptions are registered by their recipient".to_string(),
+        ));
+    }
 
     let endpoint = payload
         .subscription
         .get("endpoint")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::BadRequest("subscription.endpoint is required".to_string()))?
-        .to_string();
+        .ok_or_else(|| AppError::BadRequest("subscription.endpoint is required".to_string()))?;
+    let endpoint = validate_push_endpoint(endpoint).ok_or_else(|| {
+        AppError::BadRequest("subscription.endpoint must use a supported Web Push provider".into())
+    })?;
 
     let p256dh = payload
         .subscription
@@ -316,8 +324,8 @@ pub async fn push_subscribe(
              updated_at = CURRENT_TIMESTAMP",
     )
     .bind(&id)
-    .bind(&payload.user_id)
-    .bind(&endpoint)
+    .bind(&claims.sub)
+    .bind(endpoint.as_str())
     .bind(&p256dh)
     .bind(&auth)
     .execute(db.as_ref())

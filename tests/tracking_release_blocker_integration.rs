@@ -4,10 +4,12 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::env;
 use uuid::Uuid;
+
+mod common;
+use common::{connect_fixture, integration_enabled};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
@@ -29,22 +31,6 @@ struct RefreshClaims {
     jti: String,
     exp: i64,
     iat: i64,
-}
-
-fn integration_enabled() -> bool {
-    env::var("RUN_INTEGRATION_TESTS")
-        .map(|value| matches!(value.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
-fn integration_base_url() -> String {
-    env::var("INTEGRATION_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:5000".to_string())
-}
-
-fn integration_database_url() -> Option<String> {
-    env::var("INTEGRATION_DATABASE_URL")
-        .ok()
-        .or_else(|| env::var("DATABASE_URL").ok())
 }
 
 fn jwt_secret() -> String {
@@ -167,17 +153,8 @@ async fn setup_context() -> Result<Option<(String, Client, PgPool)>, Box<dyn std
         return Ok(None);
     }
 
-    let Some(database_url) = integration_database_url() else {
-        eprintln!("Skipping integration test. Set INTEGRATION_DATABASE_URL or DATABASE_URL.");
-        return Ok(None);
-    };
-
-    let pool = PgPoolOptions::new()
-        .max_connections(3)
-        .connect(&database_url)
-        .await?;
-
-    Ok(Some((integration_base_url(), Client::new(), pool)))
+    let (base_url, pool) = connect_fixture().await?;
+    Ok(Some((base_url, Client::new(), pool)))
 }
 
 async fn upsert_test_user(
