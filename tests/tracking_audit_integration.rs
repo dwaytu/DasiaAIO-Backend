@@ -70,6 +70,90 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn consent_grant_requires_audit_and_revocation_stops_tracking_during_audit_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let guard_id = create_fixture_user(&db, "guard", "fixture-only").await?;
+    let token = build_token("guard", &guard_id);
+    let client = Client::new();
+    let consent = format!("{base_url}/api/tracking/consent");
+    let grant = || client.post(format!("{consent}/grant")).bearer_auth(&token);
+    let revoke = || client.post(format!("{consent}/revoke")).bearer_auth(&token);
+    let heartbeat = || {
+        client
+            .post(format!("{base_url}/api/tracking/heartbeat"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "entityType": "guard", "entityId": guard_id, "status": "active",
+                "latitude": 0.0, "longitude": 0.0, "accuracyMeters": 12.0
+            }))
+    };
+
+    sqlx::query(
+        "ALTER TABLE audit_logs ADD CONSTRAINT tracking_consent_fixture_reject_grant
+         CHECK (action_key <> 'TRACKING_CONSENT_GRANTED') NOT VALID",
+    )
+    .execute(&db)
+    .await?;
+    let rejected_grant = grant().send().await;
+    sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT tracking_consent_fixture_reject_grant")
+        .execute(&db)
+        .await?;
+    assert_eq!(rejected_grant?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(heartbeat().send().await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(grant().send().await?.status(), StatusCode::OK);
+    assert_eq!(heartbeat().send().await?.status(), StatusCode::CREATED);
+
+    sqlx::query(
+        "ALTER TABLE audit_logs ADD CONSTRAINT tracking_consent_fixture_reject_revoke
+         CHECK (action_key <> 'TRACKING_CONSENT_REVOKED') NOT VALID",
+    )
+    .execute(&db)
+    .await?;
+    let revoked = revoke().send().await;
+    sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT tracking_consent_fixture_reject_revoke")
+        .execute(&db)
+        .await?;
+    let revoked = revoked?;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let revoked: Value = revoked.json().await?;
+    assert_eq!(revoked["locationTrackingConsent"], false);
+    assert!(revoked["locationTrackingConsentRevokedAt"].is_string());
+    assert_eq!(heartbeat().send().await?.status(), StatusCode::FORBIDDEN);
+    let stored = client.get(&consent).bearer_auth(&token).send().await?;
+    assert_eq!(stored.status(), StatusCode::OK);
+    let stored: Value = stored.json().await?;
+    assert_eq!(stored["locationTrackingConsent"], false);
+    assert_eq!(
+        stored["locationTrackingConsentRevokedAt"],
+        revoked["locationTrackingConsentRevokedAt"]
+    );
+
+    assert_eq!(grant().send().await?.status(), StatusCode::OK);
+    assert_eq!(revoke().send().await?.status(), StatusCode::OK);
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action_key FROM audit_logs
+         WHERE actor_user_id = $1 AND entity_type = 'tracking_consent' AND entity_id = $1
+         ORDER BY created_at",
+    )
+    .bind(&guard_id)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        audit,
+        [
+            "TRACKING_CONSENT_GRANTED",
+            "TRACKING_CONSENT_GRANTED",
+            "TRACKING_CONSENT_REVOKED"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn shift_swaps_enforce_requester_and_recipient_scope_and_preserve_decisions(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

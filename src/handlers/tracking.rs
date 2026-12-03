@@ -145,7 +145,7 @@ fn derive_schedule_status(raw_status: Option<&str>) -> String {
         .unwrap_or_else(|| "unscheduled".to_string())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct LocationTrackingConsentState {
     granted: bool,
     granted_at: Option<DateTime<Utc>>,
@@ -235,8 +235,30 @@ async fn get_location_tracking_consent_state(
     })
 }
 
-async fn record_tracking_consent_audit(
-    db: &PgPool,
+fn tracking_consent_db_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Tracking consent transaction failed: {error}"))
+}
+
+async fn lock_tracking_consent_state(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+) -> AppResult<LocationTrackingConsentState> {
+    sqlx::query_as(
+        r#"SELECT COALESCE(location_tracking_consent, false) AS granted,
+                  location_tracking_consent_granted_at AS granted_at,
+                  location_tracking_consent_revoked_at AS revoked_at,
+                  location_tracking_consent_updated_at AS updated_at
+           FROM users WHERE id = $1 FOR UPDATE"#,
+    )
+    .bind(user_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(tracking_consent_db_error)?
+    .ok_or_else(|| AppError::NotFound("User not found".to_string()))
+}
+
+async fn record_tracking_consent_audit<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
     actor_user_id: &str,
     action_key: &str,
     source_ip: &str,
@@ -254,8 +276,9 @@ async fn record_tracking_consent_audit(
                reason,
                source_ip,
                user_agent,
-               metadata
-           ) VALUES ($1, $2, $3, 'tracking_consent', $4, 'success', $5, $6, $7, $8)"#,
+               metadata,
+               created_at
+           ) VALUES ($1, $2, $3, 'tracking_consent', $4, 'success', $5, $6, $7, $8, clock_timestamp())"#,
     )
     .bind(utils::generate_id())
     .bind(actor_user_id)
@@ -265,7 +288,7 @@ async fn record_tracking_consent_audit(
     .bind(source_ip)
     .bind(user_agent)
     .bind(metadata)
-    .execute(db)
+    .execute(executor)
     .await
     .map_err(|e| {
         AppError::DatabaseError(format!(
@@ -2218,17 +2241,18 @@ pub async fn grant_tracking_consent(
         ));
     }
 
-    let previous_state = get_location_tracking_consent_state(db.as_ref(), &claims.sub).await?;
+    let mut transaction = db.begin().await.map_err(tracking_consent_db_error)?;
+    let previous_state = lock_tracking_consent_state(&mut transaction, &claims.sub).await?;
     let source_ip = utils::extract_requester(&headers);
     let user_agent = extract_user_agent(&headers);
 
     let updated_row = sqlx::query(
         r#"UPDATE users
            SET location_tracking_consent = true,
-               location_tracking_consent_granted_at = CURRENT_TIMESTAMP,
+               location_tracking_consent_granted_at = statement_timestamp(),
                location_tracking_consent_revoked_at = NULL,
-               location_tracking_consent_updated_at = CURRENT_TIMESTAMP,
-               updated_at = CURRENT_TIMESTAMP
+               location_tracking_consent_updated_at = statement_timestamp(),
+               updated_at = statement_timestamp()
            WHERE id = $1
            RETURNING
                location_tracking_consent,
@@ -2237,7 +2261,7 @@ pub async fn grant_tracking_consent(
                location_tracking_consent_updated_at"#,
     )
     .bind(&claims.sub)
-    .fetch_optional(db.as_ref())
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to grant tracking consent: {}", e)))?;
 
@@ -2262,7 +2286,7 @@ pub async fn grant_tracking_consent(
         })?;
 
     record_tracking_consent_audit(
-        db.as_ref(),
+        &mut *transaction,
         &claims.sub,
         "TRACKING_CONSENT_GRANTED",
         &source_ip,
@@ -2283,6 +2307,10 @@ pub async fn grant_tracking_consent(
         }),
     )
     .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_consent_db_error)?;
 
     Ok(Json(json!({
         "message": "Location tracking consent granted",
@@ -2306,16 +2334,17 @@ pub async fn revoke_tracking_consent(
         ));
     }
 
-    let previous_state = get_location_tracking_consent_state(db.as_ref(), &claims.sub).await?;
+    let mut transaction = db.begin().await.map_err(tracking_consent_db_error)?;
+    let previous_state = lock_tracking_consent_state(&mut transaction, &claims.sub).await?;
     let source_ip = utils::extract_requester(&headers);
     let user_agent = extract_user_agent(&headers);
 
     let updated_row = sqlx::query(
         r#"UPDATE users
            SET location_tracking_consent = false,
-               location_tracking_consent_revoked_at = CURRENT_TIMESTAMP,
-               location_tracking_consent_updated_at = CURRENT_TIMESTAMP,
-               updated_at = CURRENT_TIMESTAMP
+               location_tracking_consent_revoked_at = statement_timestamp(),
+               location_tracking_consent_updated_at = statement_timestamp(),
+               updated_at = statement_timestamp()
            WHERE id = $1
            RETURNING
                location_tracking_consent,
@@ -2324,7 +2353,7 @@ pub async fn revoke_tracking_consent(
                location_tracking_consent_updated_at"#,
     )
     .bind(&claims.sub)
-    .fetch_optional(db.as_ref())
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to revoke tracking consent: {}", e)))?;
 
@@ -2356,7 +2385,12 @@ pub async fn revoke_tracking_consent(
             ))
         })?;
 
-    record_tracking_consent_audit(
+    // Persist the privacy decision before accessing the audit sink.
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_consent_db_error)?;
+    if let Err(error) = record_tracking_consent_audit(
         db.as_ref(),
         &claims.sub,
         "TRACKING_CONSENT_REVOKED",
@@ -2377,7 +2411,10 @@ pub async fn revoke_tracking_consent(
             }
         }),
     )
-    .await?;
+    .await
+    {
+        tracing::error!(%error, "Tracking consent was revoked but the audit insert failed");
+    }
 
     Ok(Json(json!({
         "message": "Location tracking consent revoked",
