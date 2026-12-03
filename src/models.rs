@@ -69,7 +69,7 @@ pub struct User {
 }
 
 // User response (without password)
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct UserResponse {
     pub id: String,
     pub email: String,
@@ -89,31 +89,6 @@ pub struct UserResponse {
     pub last_activity_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-}
-
-impl From<User> for UserResponse {
-    fn from(user: User) -> Self {
-        UserResponse {
-            id: user.id,
-            email: user.email,
-            username: user.username,
-            role: user.role,
-            full_name: user.full_name,
-            phone_number: user.phone_number,
-            guard_number: user.guard_number,
-            guard_code: user.guard_code,
-            license_number: user.license_number,
-            license_issued_date: user.license_issued_date,
-            license_expiry_date: user.license_expiry_date,
-            address: user.address,
-            profile_photo: user.profile_photo,
-            verified: user.verified,
-            last_seen_at: user.last_seen_at,
-            last_activity_at: user.last_activity_at,
-            created_at: user.created_at,
-            updated_at: user.updated_at,
-        }
-    }
 }
 
 // Verification model

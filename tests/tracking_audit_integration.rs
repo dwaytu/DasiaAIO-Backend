@@ -70,6 +70,86 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn profile_and_directory_reads_keep_role_boundaries_and_omit_credentials(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let owner = create_fixture_user(&db, "guard", "fictional-profile-marker").await?;
+    let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let owner_token = build_token("guard", &owner);
+    let other_token = build_token("guard", &other);
+    let mut staff_tokens = Vec::new();
+    for role in ["supervisor", "admin", "superadmin"] {
+        let id = create_fixture_user(&db, role, "unused-fixture-password").await?;
+        staff_tokens.push(build_token(role, &id));
+    }
+
+    let check_profile = |profile: &Value| {
+        assert_eq!(profile["id"], owner);
+        assert_eq!(profile["role"], "guard");
+        assert_eq!(profile["full_name"], "Fictional integration user");
+        assert!(profile.get("last_activity_at").is_some());
+        assert!(profile.get("password").is_none());
+        assert!(!profile.to_string().contains("fictional-profile-marker"));
+    };
+    for path in [
+        format!("{url}/api/user/{owner}"),
+        format!("{url}/api/users/{owner}"),
+    ] {
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&other_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        for token in std::iter::once(&owner_token).chain(staff_tokens.iter()) {
+            let response = client.get(&path).bearer_auth(token).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            check_profile(&response_json(response).await);
+        }
+    }
+
+    for (path, paginated) in [
+        (format!("{url}/api/users?pageSize=200"), true),
+        (format!("{url}/api/guards"), false),
+    ] {
+        assert_eq!(
+            client
+                .get(&path)
+                .bearer_auth(&owner_token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        for token in &staff_tokens {
+            let response = client.get(&path).bearer_auth(token).send().await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let data = response_json(response).await;
+            let entries = if paginated { &data["users"] } else { &data };
+            let entries = entries
+                .as_array()
+                .ok_or("missing profile directory entries")?;
+            assert!(entries
+                .iter()
+                .all(|profile| profile.get("password").is_none()));
+            let own_profile = entries
+                .iter()
+                .find(|profile| profile["id"] == owner)
+                .ok_or("missing fixture profile")?;
+            check_profile(own_profile);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn merit_evaluations_require_matching_assignments_and_protect_guard_history(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

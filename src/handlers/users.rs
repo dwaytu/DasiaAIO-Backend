@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::{
     error::{AppError, AppResult},
-    models::{User, UserResponse},
+    models::UserResponse,
     utils,
 };
 
@@ -341,10 +341,10 @@ pub async fn get_all_users(
         .await
         .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
-    let users = sqlx::query_as::<_, User>(
+    let users = sqlx::query_as::<_, UserResponse>(
         r#"
         SELECT
-            users.id, users.email, users.username, users.password, users.role,
+            users.id, users.email, users.username, users.role,
             users.full_name, users.phone_number, users.guard_number, users.guard_code,
             users.license_number, users.license_issued_date, users.license_expiry_date,
             users.address, users.profile_photo, users.verified, users.last_seen_at,
@@ -379,13 +379,11 @@ pub async fn get_all_users(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
-    let user_responses: Vec<UserResponse> = users.into_iter().map(|u| u.into()).collect();
-
     Ok(Json(json!({
         "total": total,
         "page": page,
         "pageSize": page_size,
-        "users": user_responses
+        "users": users
     })))
 }
 
@@ -395,8 +393,8 @@ pub async fn get_guards(
 ) -> AppResult<Json<Vec<UserResponse>>> {
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
-    let guards = sqlx::query_as::<_, User>(
-        r#"SELECT id, email, username, password, role, full_name, phone_number,
+    let guards = sqlx::query_as::<_, UserResponse>(
+        r#"SELECT id, email, username, role, full_name, phone_number,
                   guard_number, guard_code, license_number, license_issued_date, license_expiry_date, address,
                   profile_photo, verified, last_seen_at, last_seen_at AS last_activity_at, created_at, updated_at
            FROM users
@@ -409,8 +407,7 @@ pub async fn get_guards(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
-    let response: Vec<UserResponse> = guards.into_iter().map(|u| u.into()).collect();
-    Ok(Json(response))
+    Ok(Json(guards))
 }
 
 pub async fn get_pending_guard_approvals(
@@ -587,8 +584,8 @@ pub async fn get_user_by_id(
 ) -> AppResult<Json<UserResponse>> {
     let _claims = utils::require_self_or_min_role(&headers, &id, "supervisor")?;
 
-    let user = sqlx::query_as::<_, User>(
-        "SELECT id, email, username, password, role, full_name, phone_number, guard_number, guard_code, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, last_seen_at, last_seen_at AS last_activity_at, created_at, updated_at FROM users WHERE id = $1"
+    let user = sqlx::query_as::<_, UserResponse>(
+        "SELECT id, email, username, role, full_name, phone_number, guard_number, guard_code, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, last_seen_at, last_seen_at AS last_activity_at, created_at, updated_at FROM users WHERE id = $1"
     )
     .bind(&id)
     .fetch_optional(db.as_ref())
@@ -596,7 +593,7 @@ pub async fn get_user_by_id(
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
-    Ok(Json(user.into()))
+    Ok(Json(user))
 }
 
 pub async fn update_user(
