@@ -70,6 +70,216 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn guard_approval_is_role_scoped_and_rolls_back_when_notifications_or_audit_fail(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let creator = create_fixture_user(&db, "supervisor", "unused-fixture-password").await?;
+    let creator_token = build_token("supervisor", &creator);
+    let guard = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let guard_token = build_token("guard", &guard);
+    let admin = create_fixture_user(&db, "admin", "unused-fixture-password").await?;
+    let admin_token = build_token("admin", &admin);
+    let owner = create_fixture_user(&db, "superadmin", "unused-fixture-password").await?;
+    let owner_token = build_token("superadmin", &owner);
+    let username = format!("fictional_{}", Uuid::new_v4().simple());
+    let password = format!("Fixture!A9{}", Uuid::new_v4().simple());
+    let payload = json!({
+        "email": format!("{username}@example.test"), "username": username, "password": password,
+        "role": "guard", "fullName": "Fictional approval applicant", "phoneNumber": "09170000000",
+        "licenseNumber": "Fictional license", "licenseIssuedDate": "2024-01-01T00:00:00Z",
+        "licenseExpiryDate": "2030-01-01T00:00:00Z"
+    });
+    let create_url = format!("{url}/api/users");
+    let mut elevated_payload = payload.clone();
+    elevated_payload["role"] = json!("admin");
+    assert_eq!(
+        client
+            .post(&create_url)
+            .bearer_auth(&creator_token)
+            .json(&elevated_payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&create_url)
+            .bearer_auth(&guard_token)
+            .json(&payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = client
+        .post(&create_url)
+        .bearer_auth(&creator_token)
+        .json(&payload)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response_json(response).await;
+    let applicant = body["userId"].as_str().expect("created user's ID");
+    assert_eq!(body["approvalStatus"], "pending");
+
+    let pending_url = format!("{url}/api/users/pending-approvals");
+    assert_eq!(
+        client.get(&pending_url).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let approval_url = format!("{url}/api/users/{applicant}/approval");
+    let approve = json!({"action": "approve"});
+    for token in [&creator_token, &guard_token] {
+        assert_eq!(
+            client
+                .get(&pending_url)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .put(&approval_url)
+                .bearer_auth(token)
+                .json(&approve)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for token in [&admin_token, &owner_token] {
+        let response = client.get(&pending_url).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body["users"]
+            .as_array()
+            .expect("pending approvals")
+            .iter()
+            .any(|user| user["id"] == applicant && user.get("password").is_none()));
+    }
+    let credentials = json!({"identifier": username, "password": password});
+    let login_url = format!("{url}/api/login");
+    assert_eq!(
+        client
+            .post(&login_url)
+            .json(&credentials)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .put(&approval_url)
+            .bearer_auth(&admin_token)
+            .json(&json!({"action":"reject"}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Reject only this fictional workflow at two different points inside the transaction.
+    sqlx::raw_sql(r#"
+        CREATE OR REPLACE FUNCTION fixture_fail_guard_approval_notification() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.type = 'account_approval' AND EXISTS (SELECT 1 FROM users WHERE id = NEW.user_id AND full_name = 'Fixture notification failure') THEN
+                RAISE EXCEPTION 'Fixture blocks approval notification';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER fixture_fail_guard_approval_notification BEFORE INSERT ON notifications
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_guard_approval_notification();
+        CREATE OR REPLACE FUNCTION fixture_fail_guard_approval_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.result = 'success' AND NEW.action_key LIKE 'PUT /api/users/%/approval'
+                AND EXISTS (SELECT 1 FROM users WHERE id = NEW.entity_id AND full_name = 'Fixture audit failure') THEN
+                RAISE EXCEPTION 'Fixture blocks approval audit';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER fixture_fail_guard_approval_audit BEFORE INSERT ON audit_logs
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_guard_approval_audit();
+    "#).execute(&db).await?;
+    for marker in ["Fixture notification failure", "Fixture audit failure"] {
+        sqlx::query("UPDATE users SET full_name = $1 WHERE id = $2")
+            .bind(marker)
+            .bind(applicant)
+            .execute(&db)
+            .await?;
+        assert_eq!(
+            client
+                .put(&approval_url)
+                .bearer_auth(&admin_token)
+                .json(&approve)
+                .send()
+                .await?
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let state: (String, Option<String>, bool, i64) = sqlx::query_as(
+            "SELECT approval_status, approved_by, approval_date IS NULL, (SELECT count(*) FROM notifications WHERE type = 'account_approval' AND user_id IN ($1, $2)) FROM users WHERE id = $1",
+        ).bind(applicant).bind(&creator).fetch_one(&db).await?;
+        assert_eq!(state, ("pending".to_string(), None, true, 0));
+    }
+    sqlx::query("UPDATE users SET full_name = 'Fictional approval applicant' WHERE id = $1")
+        .bind(applicant)
+        .execute(&db)
+        .await?;
+    assert_eq!(
+        client
+            .put(&approval_url)
+            .bearer_auth(&owner_token)
+            .json(&approve)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .put(&approval_url)
+            .bearer_auth(&admin_token)
+            .json(&approve)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .post(&login_url)
+            .json(&credentials)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let notifications: Vec<String> = sqlx::query_scalar(
+        "SELECT user_id FROM notifications WHERE type = 'account_approval' AND user_id IN ($1, $2)",
+    )
+    .bind(applicant)
+    .bind(&creator)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(notifications.len(), 2);
+    assert!(notifications.iter().any(|id| id == applicant) && notifications.contains(&creator));
+    let audit: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT actor_user_id, metadata->>'approvalStatus', created_at = (SELECT approval_date FROM users WHERE id = $1) FROM audit_logs WHERE entity_id = $1 AND action_key = $2 AND result = 'success'",
+    ).bind(applicant).bind(format!("PUT /api/users/{applicant}/approval")).fetch_all(&db).await?;
+    assert_eq!(audit, vec![(owner, "approved".to_string(), true)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_check_exceptions_and_follow_up_enforce_site_scope_and_audit_integrity(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

@@ -470,7 +470,8 @@ pub async fn update_guard_approval_status(
         ));
     }
 
-    let user = sqlx::query(
+    let mut tx = db.begin().await.map_err(guard_approval_error)?;
+    let user = sqlx::query_as::<_, (String, String, String, Option<String>)>(
         r#"UPDATE users AS applicant
            SET approval_status = $1,
                approved_by = $2,
@@ -485,30 +486,17 @@ pub async fn update_guard_approval_status(
                  WHERE creator.id = applicant.created_by
                    AND LOWER(creator.role) = 'supervisor'
              )
-           RETURNING applicant.id, applicant.email, applicant.username, applicant.full_name,
-                     applicant.created_by,
-                     COALESCE(applicant.approval_status, 'approved') AS approval_status"#,
+           RETURNING applicant.id, applicant.email, applicant.username, applicant.created_by"#,
     )
     .bind(new_status)
     .bind(&claims.sub)
     .bind(&id)
-    .fetch_optional(db.as_ref())
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
+    .map_err(guard_approval_error)?
     .ok_or_else(|| AppError::NotFound("Pending guard registration not found".to_string()))?;
 
-    let target_user_id: String = user
-        .try_get("id")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse target user id: {}", e)))?;
-    let target_email: String = user
-        .try_get("email")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse target email: {}", e)))?;
-    let target_username: String = user
-        .try_get("username")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse target username: {}", e)))?;
-    let creator_id: Option<String> = user
-        .try_get("created_by")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse account creator: {}", e)))?;
+    let (target_user_id, target_email, target_username, creator_id) = user;
 
     let notification_title = if new_status == "approved" {
         "Guard Account Approved"
@@ -533,9 +521,9 @@ pub async fn update_guard_approval_status(
     .bind(notification_title)
     .bind(&notification_message)
     .bind("account_approval")
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to create approval notification: {}", e)))?;
+    .map_err(guard_approval_error)?;
 
     if let Some(creator_id) = creator_id.filter(|creator_id| creator_id != &target_user_id) {
         let creator_notification_id = utils::generate_id();
@@ -561,10 +549,31 @@ pub async fn update_guard_approval_status(
         .bind(notification_title)
         .bind(creator_message)
         .bind("account_approval")
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
-        .map_err(|e| AppError::DatabaseError(format!("Failed to notify account creator: {}", e)))?;
+        .map_err(guard_approval_error)?;
     }
+
+    let path = format!("/api/users/{id}/approval");
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    sqlx::query(
+        r#"INSERT INTO audit_logs
+           (id, actor_user_id, action_key, entity_type, entity_id, result, reason, source_ip, user_agent, metadata)
+           VALUES ($1, $2, $3, 'users', $4, 'success', 'HTTP 200', $5, $6, $7)"#,
+    )
+    .bind(utils::generate_id())
+    .bind(&claims.sub)
+    .bind(format!("PUT {path}"))
+    .bind(&target_user_id)
+    .bind(utils::extract_requester(&headers))
+    .bind(user_agent)
+    .bind(json!({"status": 200, "path": path, "method": "PUT", "approvalStatus": new_status}))
+    .execute(&mut *tx)
+    .await
+    .map_err(guard_approval_error)?;
+    tx.commit().await.map_err(guard_approval_error)?;
 
     Ok(Json(json!({
         "message": if new_status == "approved" { "Guard account approved" } else { "Guard account rejected" },
@@ -575,6 +584,10 @@ pub async fn update_guard_approval_status(
             "approvalStatus": new_status,
         }
     })))
+}
+
+fn guard_approval_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Failed to record guard approval decision: {error}"))
 }
 
 pub async fn get_user_by_id(
