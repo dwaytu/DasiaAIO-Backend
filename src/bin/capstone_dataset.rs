@@ -40,9 +40,6 @@ struct SourceGuard {
 struct SourceSite {
     id: String,
     name: String,
-    address: Option<String>,
-    latitude: f64,
-    longitude: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -619,7 +616,7 @@ async fn read_live_guards(pool: &PgPool) -> Result<Vec<SourceGuard>> {
 async fn read_live_sites(pool: &PgPool) -> Result<Vec<SourceSite>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, name, address, latitude, longitude
+        SELECT id, name
         FROM client_sites
         WHERE is_active = true
           AND (LOWER(name) LIKE '%tagum%' OR LOWER(COALESCE(address, '')) LIKE '%tagum%')
@@ -636,9 +633,6 @@ async fn read_live_sites(pool: &PgPool) -> Result<Vec<SourceSite>> {
             Ok(SourceSite {
                 id: row.try_get("id")?,
                 name: row.try_get("name")?,
-                address: row.try_get("address")?,
-                latitude: row.try_get("latitude")?,
-                longitude: row.try_get("longitude")?,
             })
         })
         .collect()
@@ -3223,14 +3217,7 @@ fn print_seed_plan(
     println!("Guard location fields: address present for {}/{} guards; no guard latitude/longitude fields are available, so geographic distance is not calculated.", address_count, guards.len());
     println!("Selected Tagum sites:");
     for site in sites {
-        println!(
-            "SITE|{}|{}|{}|{:.6}|{:.6}",
-            site.id,
-            site.name,
-            site.address.as_deref().unwrap_or("No address"),
-            site.latitude,
-            site.longitude
-        );
+        println!("SITE|{}|{}", site.id, site.name);
     }
     println!("SITE | PRIMARY GUARDS | RELIEF GUARDS | DAY | EVENING | NIGHT");
     for (site_index, roster) in rosters.iter().enumerate() {
@@ -4942,9 +4929,6 @@ mod tests {
         SourceSite {
             id: format!("site-{index}"),
             name: format!("Tagum Site {index}"),
-            address: Some("Tagum City, Davao del Norte".to_string()),
-            latitude: 7.45 + index as f64 * 0.01,
-            longitude: 125.80 + index as f64 * 0.01,
         }
     }
 
