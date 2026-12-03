@@ -70,6 +70,246 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn post_check_settings_enforce_scope_and_cancel_prompts_before_auditing_disable(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let mut accounts = Vec::new();
+    for role in [
+        "guard",
+        "guard",
+        "supervisor",
+        "supervisor",
+        "admin",
+        "superadmin",
+    ] {
+        let id = create_fixture_user(&db, role, "unused-fixture-password").await?;
+        let token = build_token(role, &id);
+        accounts.push((id, token));
+    }
+    let [(guard, guard_token), (_, other_guard), (supervisor, supervisor_token), (_, other_supervisor), (admin, admin_token), (superadmin, superadmin_token)] =
+        accounts.as_slice()
+    else {
+        unreachable!("the fixture creates six accounts");
+    };
+
+    let site = Uuid::new_v4().to_string();
+    let shift = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO client_sites (id, name, latitude, longitude) VALUES ($1, 'Fictional post-check site', 0, 0)")
+        .bind(&site).execute(&db).await?;
+
+    let settings_url = format!("{url}/api/post-checks/sites/{site}");
+    let enabled = json!({"enabled": true, "responseMinutes": 5, "supervisorId": supervisor});
+    assert_eq!(
+        client
+            .put(&settings_url)
+            .json(&enabled)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for token in [guard_token, supervisor_token] {
+        assert_eq!(
+            client
+                .put(&settings_url)
+                .bearer_auth(token)
+                .json(&enabled)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let invalid = json!({"enabled": true, "responseMinutes": 31, "supervisorId": supervisor});
+    assert_eq!(
+        client
+            .put(&settings_url)
+            .bearer_auth(admin_token)
+            .json(&invalid)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM post_check_sites WHERE site_id = $1")
+            .bind(&site)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(stored, 0);
+    assert_eq!(
+        client
+            .put(&settings_url)
+            .bearer_auth(admin_token)
+            .json(&enabled)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    sqlx::query("INSERT INTO shifts (id, guard_id, start_time, end_time, client_site, status) VALUES ($1, $2, clock_timestamp() - INTERVAL '5 minutes', clock_timestamp() + INTERVAL '1 hour', $3, 'scheduled')")
+        .bind(&shift).bind(guard).bind(&site).execute(&db).await?;
+    let first = Uuid::new_v4().to_string();
+    let trigger_url = format!("{url}/api/post-checks/trigger");
+    let trigger =
+        |id: &str| json!({"requestId": id, "shiftId": shift, "guardId": guard, "siteId": site});
+    assert_eq!(
+        client
+            .post(&trigger_url)
+            .bearer_auth(supervisor_token)
+            .json(&trigger(&first))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for _ in 0..2 {
+        let response = client
+            .post(&trigger_url)
+            .bearer_auth(admin_token)
+            .json(&trigger(&first))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["id"], first);
+    }
+
+    let manage_url = format!("{url}/api/post-checks/manage");
+    assert_eq!(
+        client
+            .get(&manage_url)
+            .bearer_auth(guard_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (token, visible) in [
+        (supervisor_token, true),
+        (other_supervisor, false),
+        (admin_token, true),
+        (superadmin_token, true),
+    ] {
+        let response = client.get(&manage_url).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["checks"]
+                .as_array()
+                .expect("check list")
+                .iter()
+                .any(|check| check["id"] == first),
+            visible
+        );
+    }
+    let mine_url = format!("{url}/api/post-checks/mine");
+    for (token, visible) in [(guard_token, true), (other_guard, false)] {
+        let response = client.get(&mine_url).bearer_auth(token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["checks"]
+                .as_array()
+                .expect("check list")
+                .iter()
+                .any(|check| check["id"] == first),
+            visible
+        );
+    }
+    assert_eq!(
+        client
+            .get(&mine_url)
+            .bearer_auth(supervisor_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response_url = format!("{url}/api/post-checks/{first}/respond");
+    assert_eq!(
+        client
+            .post(&response_url)
+            .bearer_auth(other_guard)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .post(&response_url)
+            .bearer_auth(guard_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let pending = Uuid::new_v4().to_string();
+    assert_eq!(
+        client
+            .post(&trigger_url)
+            .bearer_auth(admin_token)
+            .json(&trigger(&pending))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    // Check during the write transaction, before a scheduler tick could repair the state.
+    sqlx::raw_sql(r#"
+        CREATE OR REPLACE FUNCTION check_fixture_post_disable_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.action_key = 'POST_CHECK_SITE_CONFIGURED' AND NEW.metadata->>'enabled' = 'false'
+              AND EXISTS (SELECT 1 FROM post_checks p JOIN notifications n ON n.id = p.id
+                          WHERE p.site_id = NEW.entity_id AND p.responded_at IS NULL
+                            AND p.sent_at IS NOT NULL AND (p.cancelled_at IS NULL OR NOT n.read)) THEN
+                RAISE EXCEPTION 'Post check cancellation must precede the disable audit';
+            END IF;
+            RETURN NEW;
+        END $$;
+        DROP TRIGGER IF EXISTS check_fixture_post_disable_audit ON audit_logs;
+        CREATE TRIGGER check_fixture_post_disable_audit BEFORE INSERT ON audit_logs
+        FOR EACH ROW EXECUTE FUNCTION check_fixture_post_disable_audit();
+    "#).execute(&db).await?;
+    let disabled = json!({"enabled": false, "responseMinutes": 5, "supervisorId": supervisor});
+    assert_eq!(
+        client
+            .put(&settings_url)
+            .bearer_auth(superadmin_token)
+            .json(&disabled)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let state: (bool, bool, bool) = sqlx::query_as(
+        "SELECT NOT s.enabled, p.cancelled_at = s.updated_at, n.read FROM post_check_sites s JOIN post_checks p ON p.site_id = s.site_id JOIN notifications n ON n.id = p.id WHERE p.id = $1",
+    ).bind(&pending).fetch_one(&db).await?;
+    assert_eq!(state, (true, true, true));
+    assert_eq!(
+        client
+            .post(format!("{url}/api/post-checks/{pending}/respond"))
+            .bearer_auth(guard_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let settings_actors: Vec<String> = sqlx::query_scalar("SELECT actor_user_id FROM audit_logs WHERE action_key = 'POST_CHECK_SITE_CONFIGURED' AND entity_id = $1 ORDER BY created_at")
+        .bind(&site).fetch_all(&db).await?;
+    assert_eq!(settings_actors, vec![admin.clone(), superadmin.clone()]);
+    let prompt_audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE action_key = 'POST_CHECK_MANUALLY_TRIGGERED' AND entity_id = $1 AND actor_user_id = $2")
+        .bind(&first).bind(admin).fetch_one(&db).await?;
+    assert_eq!(prompt_audits, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn trip_lifecycle_validates_allocation_roles_and_completion_state(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

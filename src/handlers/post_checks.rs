@@ -555,7 +555,7 @@ async fn configure(
            VALUES ($1, $2, $3, $4)
            ON CONFLICT (site_id) DO UPDATE SET enabled = EXCLUDED.enabled,
               response_minutes = EXCLUDED.response_minutes, supervisor_id = EXCLUDED.supervisor_id,
-              updated_at = clock_timestamp()
+              updated_at = $5
            WHERE (post_check_sites.enabled, post_check_sites.response_minutes, post_check_sites.supervisor_id)
              IS DISTINCT FROM (EXCLUDED.enabled, EXCLUDED.response_minutes, EXCLUDED.supervisor_id)"#,
     )
@@ -563,10 +563,17 @@ async fn configure(
     .bind(settings.enabled)
     .bind(settings.response_minutes)
     .bind(&settings.supervisor_id)
+    .bind(now)
     .execute(&mut *tx)
     .await
     .map_err(database_error)?;
     if result.rows_affected() > 0 {
+        if !settings.enabled {
+            // Reconcile against the disabled policy before returning success.
+            reconcile_in_flight(&mut tx, now)
+                .await
+                .map_err(database_error)?;
+        }
         audit(
             &mut tx,
             &admin.sub,
