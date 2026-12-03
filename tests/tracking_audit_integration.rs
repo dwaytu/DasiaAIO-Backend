@@ -116,6 +116,28 @@ async fn guard_approval_is_role_scoped_and_rolls_back_when_notifications_or_audi
             .status(),
         StatusCode::FORBIDDEN
     );
+    for (token, weak_password) in [
+        (&creator_token, "Aa1!"),
+        (&admin_token, "onlylowercaseletters"),
+    ] {
+        let mut weak_payload = payload.clone();
+        weak_payload["password"] = json!(weak_password);
+        assert_eq!(
+            client
+                .post(&create_url)
+                .bearer_auth(token)
+                .json(&weak_payload)
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE username = $1")
+        .bind(&username)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(rejected, 0);
     let response = client
         .post(&create_url)
         .bearer_auth(&creator_token)

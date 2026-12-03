@@ -214,6 +214,7 @@ pub async fn create_user_by_actor(
     }
 
     utils::validate_email(&payload.email)?;
+    utils::validate_password_strength(&payload.password)?;
 
     let existing = sqlx::query("SELECT id FROM users WHERE email = $1 OR username = $2")
         .bind(&payload.email)
