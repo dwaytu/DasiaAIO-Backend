@@ -2479,6 +2479,143 @@ async fn web_push_registration_is_recipient_owned_and_provider_scoped(
 }
 
 #[tokio::test]
+async fn client_site_setup_and_edits_require_staff_and_preserve_rejected_state(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let guard_id = create_fixture_user(&db, "guard", "fixture-only").await?;
+    let supervisor = build_token("supervisor", &supervisor_id);
+    let guard = build_token("guard", &guard_id);
+    let client = Client::new();
+    let sites = format!("{base_url}/api/tracking/client-sites");
+    let setup = format!("{sites}/with-geofence");
+    let name = format!("Fictional site {}", Uuid::new_v4());
+    let mut payload = json!({
+        "name": name,
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "geofenceRadiusKm": 0.5
+    });
+
+    assert_eq!(
+        client.get(&sites).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&sites)
+            .bearer_auth(&guard)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&setup)
+            .bearer_auth(&guard)
+            .json(&payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    payload["geofenceRadiusKm"] = json!(-1.0);
+    assert_eq!(
+        client
+            .post(&setup)
+            .bearer_auth(&supervisor)
+            .json(&payload)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let rejected_site_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM client_sites WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(rejected_site_count, 0);
+
+    payload["geofenceRadiusKm"] = json!(0.5);
+    let created = client
+        .post(&setup)
+        .bearer_auth(&supervisor)
+        .json(&payload)
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await?;
+    let site_id = created["siteId"].as_str().expect("site ID");
+    let zone_id = created["zoneId"].as_str().expect("zone ID");
+    let site = format!("{sites}/{site_id}");
+    let stored_radius: f64 = sqlx::query_scalar(
+        "SELECT radius_km::double precision FROM site_geofences WHERE id = $1 AND client_site_id = $2 AND created_by = $3",
+    )
+    .bind(zone_id)
+    .bind(site_id)
+    .bind(&supervisor_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(stored_radius, 0.5);
+
+    let updated_name = format!("{name} updated");
+    let edit = json!({"name": updated_name, "latitude": 0.0, "longitude": 0.0});
+    assert_eq!(
+        client
+            .put(&site)
+            .bearer_auth(&guard)
+            .json(&edit)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let stored_name: String = sqlx::query_scalar("SELECT name FROM client_sites WHERE id = $1")
+        .bind(site_id)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(stored_name, name);
+    assert_eq!(
+        client
+            .put(&site)
+            .bearer_auth(&supervisor)
+            .json(&edit)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let list = client.get(&sites).bearer_auth(&supervisor).send().await?;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list: Value = list.json().await?;
+    assert!(list["sites"]
+        .as_array()
+        .expect("site list")
+        .iter()
+        .any(|entry| {
+            entry["id"].as_str() == Some(site_id) && entry["name"].as_str() == Some(&updated_name)
+        }));
+
+    let successful_writes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE actor_user_id = $1 AND result = 'success' AND action_key IN ($2, $3)",
+    )
+    .bind(&supervisor_id)
+    .bind("POST /api/tracking/client-sites/with-geofence")
+    .bind(format!("PUT /api/tracking/client-sites/{site_id}"))
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(successful_writes, 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn geofence_zone_crud_and_rbac_scenarios() -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
         eprintln!("Skipping integration test. Set RUN_INTEGRATION_TESTS=true to run.");
