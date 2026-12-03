@@ -2441,15 +2441,15 @@ pub async fn get_client_sites(
     Ok(Json(json!({ "sites": payload })))
 }
 
-fn client_site_write_error(error: sqlx::Error) -> AppError {
-    AppError::DatabaseError(format!("Client site write failed: {error}"))
+fn tracking_settings_write_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Tracking settings write failed: {error}"))
 }
 
-async fn audit_client_site_write(
+async fn audit_tracking_settings_write(
     transaction: &mut Transaction<'_, Postgres>,
     headers: &HeaderMap,
     actor_id: &str,
-    site_id: &str,
+    (entity_type, entity_id): (&str, &str),
     method: &str,
     path: &str,
     status: StatusCode,
@@ -2461,19 +2461,20 @@ async fn audit_client_site_write(
         r#"INSERT INTO audit_logs (
                id, actor_user_id, action_key, entity_type, entity_id, result,
                reason, source_ip, user_agent, metadata, created_at
-           ) VALUES ($1, $2, $3, 'client_site', $4, 'success', $5, $6, $7, $8, clock_timestamp())"#,
+           ) VALUES ($1, $2, $3, $4, $5, 'success', $6, $7, $8, $9, clock_timestamp())"#,
     )
     .bind(utils::generate_id())
     .bind(actor_id)
     .bind(format!("{method} {path}"))
-    .bind(site_id)
+    .bind(entity_type)
+    .bind(entity_id)
     .bind(format!("HTTP {}", status.as_u16()))
     .bind(utils::extract_requester(headers))
     .bind(user_agent)
     .bind(json!({ "status": status.as_u16(), "path": path, "method": method }))
     .execute(&mut **transaction)
     .await
-    .map_err(client_site_write_error)?;
+    .map_err(tracking_settings_write_error)?;
     Ok(())
 }
 
@@ -2491,7 +2492,7 @@ pub async fn create_client_site(
     validate_coordinates(payload.latitude, payload.longitude)?;
 
     let site_id = utils::generate_id();
-    let mut transaction = db.begin().await.map_err(client_site_write_error)?;
+    let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
 
     sqlx::query(
         r#"INSERT INTO client_sites (id, name, address, latitude, longitude, is_active, created_by)
@@ -2508,11 +2509,11 @@ pub async fn create_client_site(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create client site: {}", e)))?;
 
-    audit_client_site_write(
+    audit_tracking_settings_write(
         &mut transaction,
         &headers,
         &claims.sub,
-        &site_id,
+        ("client_site", &site_id),
         "POST",
         "/api/tracking/client-sites",
         StatusCode::CREATED,
@@ -2521,7 +2522,7 @@ pub async fn create_client_site(
     transaction
         .commit()
         .await
-        .map_err(client_site_write_error)?;
+        .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("client_site_created");
 
@@ -2600,11 +2601,11 @@ pub async fn create_client_site_with_geofence(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create site check-in area: {}", e)))?;
 
-    audit_client_site_write(
+    audit_tracking_settings_write(
         &mut transaction,
         &headers,
         &claims.sub,
-        &site_id,
+        ("client_site", &site_id),
         "POST",
         "/api/tracking/client-sites/with-geofence",
         StatusCode::CREATED,
@@ -2642,7 +2643,7 @@ pub async fn update_client_site(
 
     validate_coordinates(payload.latitude, payload.longitude)?;
 
-    let mut transaction = db.begin().await.map_err(client_site_write_error)?;
+    let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
     let updated = sqlx::query(
         r#"UPDATE client_sites
            SET name = $1,
@@ -2667,11 +2668,11 @@ pub async fn update_client_site(
         return Err(AppError::NotFound("Client site not found".to_string()));
     }
 
-    audit_client_site_write(
+    audit_tracking_settings_write(
         &mut transaction,
         &headers,
         &claims.sub,
-        &site_id,
+        ("client_site", &site_id),
         "PUT",
         &format!("/api/tracking/client-sites/{site_id}"),
         StatusCode::OK,
@@ -2680,7 +2681,7 @@ pub async fn update_client_site(
     transaction
         .commit()
         .await
-        .map_err(client_site_write_error)?;
+        .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("client_site_updated");
 
@@ -2696,7 +2697,7 @@ pub async fn delete_client_site(
     Path(site_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let claims = utils::require_min_role(&headers, "supervisor")?;
-    let mut transaction = db.begin().await.map_err(client_site_write_error)?;
+    let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
 
     let deleted = sqlx::query("DELETE FROM client_sites WHERE id = $1")
         .bind(&site_id)
@@ -2708,11 +2709,11 @@ pub async fn delete_client_site(
         return Err(AppError::NotFound("Client site not found".to_string()));
     }
 
-    audit_client_site_write(
+    audit_tracking_settings_write(
         &mut transaction,
         &headers,
         &claims.sub,
-        &site_id,
+        ("client_site", &site_id),
         "DELETE",
         &format!("/api/tracking/client-sites/{site_id}"),
         StatusCode::OK,
@@ -2721,7 +2722,7 @@ pub async fn delete_client_site(
     transaction
         .commit()
         .await
-        .map_err(client_site_write_error)?;
+        .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("client_site_deleted");
 
@@ -2848,20 +2849,10 @@ pub async fn create_site_geofence(
     let claims = utils::require_min_role(&headers, "supervisor")?;
     let (zone_type, radius_km, polygon_points, is_active) = validate_geofence_payload(&payload)?;
 
-    let site_exists =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM client_sites WHERE id = $1")
-            .bind(&site_id)
-            .fetch_one(db.as_ref())
-            .await
-            .map_err(|e| AppError::DatabaseError(format!("Failed to verify client site: {}", e)))?;
-
-    if site_exists == 0 {
-        return Err(AppError::NotFound("Client site not found".to_string()));
-    }
-
     let zone_id = utils::generate_id();
+    let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
 
-    sqlx::query(
+    let created = sqlx::query(
         r#"INSERT INTO site_geofences (
                id,
                client_site_id,
@@ -2870,7 +2861,10 @@ pub async fn create_site_geofence(
                polygon_points,
                is_active,
                created_by
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+           )
+           SELECT $1, id, $3, $4, $5, $6, $7
+           FROM client_sites WHERE id = $2
+           FOR KEY SHARE"#,
     )
     .bind(&zone_id)
     .bind(&site_id)
@@ -2879,9 +2873,27 @@ pub async fn create_site_geofence(
     .bind(polygon_points)
     .bind(is_active)
     .bind(&claims.sub)
-    .execute(db.as_ref())
+    .execute(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create geofence zone: {}", e)))?;
+
+    if created.rows_affected() == 0 {
+        return Err(AppError::NotFound("Client site not found".to_string()));
+    }
+    audit_tracking_settings_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        ("site_geofence", &zone_id),
+        "POST",
+        &format!("/api/tracking/client-sites/{site_id}/geofences"),
+        StatusCode::CREATED,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("geofence_zone_created");
 
@@ -2901,8 +2913,9 @@ pub async fn update_geofence_zone(
     Path(zone_id): Path<String>,
     Json(payload): Json<UpsertGeofenceZoneRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let _claims = utils::require_min_role(&headers, "supervisor")?;
+    let claims = utils::require_min_role(&headers, "supervisor")?;
     let (zone_type, radius_km, polygon_points, is_active) = validate_geofence_payload(&payload)?;
+    let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
 
     let updated = sqlx::query(
         r#"UPDATE site_geofences
@@ -2918,13 +2931,28 @@ pub async fn update_geofence_zone(
     .bind(polygon_points)
     .bind(is_active)
     .bind(&zone_id)
-    .execute(db.as_ref())
+    .execute(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to update geofence zone: {}", e)))?;
 
     if updated.rows_affected() == 0 {
         return Err(AppError::NotFound("Geofence zone not found".to_string()));
     }
+
+    audit_tracking_settings_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        ("site_geofence", &zone_id),
+        "PUT",
+        &format!("/api/tracking/geofences/{zone_id}"),
+        StatusCode::OK,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("geofence_zone_updated");
 
@@ -2939,17 +2967,33 @@ pub async fn delete_geofence_zone(
     headers: HeaderMap,
     Path(zone_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let _claims = utils::require_min_role(&headers, "supervisor")?;
+    let claims = utils::require_min_role(&headers, "supervisor")?;
+    let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
 
     let deleted = sqlx::query("DELETE FROM site_geofences WHERE id = $1")
         .bind(&zone_id)
-        .execute(db.as_ref())
+        .execute(&mut *transaction)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to delete geofence zone: {}", e)))?;
 
     if deleted.rows_affected() == 0 {
         return Err(AppError::NotFound("Geofence zone not found".to_string()));
     }
+
+    audit_tracking_settings_write(
+        &mut transaction,
+        &headers,
+        &claims.sub,
+        ("site_geofence", &zone_id),
+        "DELETE",
+        &format!("/api/tracking/geofences/{zone_id}"),
+        StatusCode::OK,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("geofence_zone_deleted");
 

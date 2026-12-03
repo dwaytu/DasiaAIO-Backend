@@ -2729,6 +2729,87 @@ async fn client_site_writes_rollback_if_the_success_audit_is_rejected(
 }
 
 #[tokio::test]
+async fn standalone_geofence_writes_rollback_if_the_success_audit_is_rejected(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let token = build_token("supervisor", &supervisor_id);
+    let client = Client::new();
+    let site_id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO client_sites (id, name, latitude, longitude) VALUES ($1, 'Fictional site for geofence auditing', 0, 0)")
+        .bind(&site_id)
+        .execute(&db)
+        .await?;
+
+    let create_path = format!("/api/tracking/client-sites/{site_id}/geofences");
+    let baseline = json!({"zoneType": "radius", "radiusKm": 0.5, "isActive": true});
+    let edit = json!({"zoneType": "radius", "radiusKm": 0.75, "isActive": false});
+    let create = |payload: &Value| {
+        client
+            .post(format!("{base_url}{create_path}"))
+            .bearer_auth(&token)
+            .json(payload)
+    };
+    let created = create(&baseline).send().await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await?;
+    let zone_id = created["zoneId"].as_str().expect("zone ID");
+    let zone_path = format!("/api/tracking/geofences/{zone_id}");
+    let zone = format!("{base_url}{zone_path}");
+    let update = || client.put(&zone).bearer_auth(&token).json(&edit);
+    let delete = || client.delete(&zone).bearer_auth(&token);
+
+    sqlx::query(
+        "ALTER TABLE audit_logs ADD CONSTRAINT geofence_fixture_reject_success
+         CHECK (entity_type <> 'site_geofence' OR result <> 'success') NOT VALID",
+    )
+    .execute(&db)
+    .await?;
+    let rejected = [
+        create(&edit).send().await,
+        update().send().await,
+        delete().send().await,
+    ];
+    sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT geofence_fixture_reject_success")
+        .execute(&db)
+        .await?;
+    for result in rejected {
+        assert_eq!(result?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    let retained: Vec<(String, f64, bool)> = sqlx::query_as(
+        "SELECT id, radius_km, is_active FROM site_geofences WHERE client_site_id = $1",
+    )
+    .bind(&site_id)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(retained, [(zone_id.to_string(), 0.5, true)]);
+    assert_eq!(update().send().await?.status(), StatusCode::OK);
+    assert_eq!(delete().send().await?.status(), StatusCode::OK);
+    assert_eq!(delete().send().await?.status(), StatusCode::NOT_FOUND);
+    let audits: Vec<(String, String)> = sqlx::query_as(
+        "SELECT entity_id, action_key FROM audit_logs
+         WHERE actor_user_id = $1 AND entity_type = 'site_geofence' AND result = 'success'
+         ORDER BY created_at",
+    )
+    .bind(&supervisor_id)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        audits,
+        [
+            (zone_id.to_string(), format!("POST {create_path}")),
+            (zone_id.to_string(), format!("PUT {zone_path}")),
+            (zone_id.to_string(), format!("DELETE {zone_path}")),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn geofence_zone_crud_and_rbac_scenarios() -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
         eprintln!("Skipping integration test. Set RUN_INTEGRATION_TESTS=true to run.");
