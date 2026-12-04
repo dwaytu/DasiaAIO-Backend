@@ -70,6 +70,140 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn mdr_batch_reads_enforce_roles_and_handle_missing_commit_timestamps(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let guard_id = create_fixture_user(&db, "guard", "fixture-only").await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let admin_id = create_fixture_user(&db, "admin", "fixture-only").await?;
+    let superadmin_id = create_fixture_user(&db, "superadmin", "fixture-only").await?;
+    let guard = build_token("guard", &guard_id);
+    let supervisor = build_token("supervisor", &supervisor_id);
+    let admin = build_token("admin", &admin_id);
+    let superadmin = build_token("superadmin", &superadmin_id);
+
+    let batch = Uuid::new_v4().to_string();
+    let legacy_batch = Uuid::new_v4().to_string();
+    let filename = format!("Fictional MDR {batch}.xlsx");
+    sqlx::query(
+        "INSERT INTO mdr_import_batches (id, filename, report_month, uploaded_by, status, created_at)
+         VALUES ($1, $2, '2026-12', $3, 'reviewing', NOW() - INTERVAL '25 hours'),
+                ($4, 'Fictional legacy MDR.xlsx', '2026-11', $3, 'committed', NOW())",
+    )
+    .bind(&batch)
+    .bind(&filename)
+    .bind(&admin_id)
+    .bind(&legacy_batch)
+    .execute(&db)
+    .await?;
+    let row = Uuid::new_v4().to_string();
+    let unrelated_row = Uuid::new_v4().to_string();
+    let stored_payload = json!({"fixtureOnlyRawValue": "unneeded staging data"});
+    sqlx::query(
+        "INSERT INTO mdr_staging_rows
+         (id, batch_id, sheet_name, row_number, section, match_status, raw_payload, validation_errors)
+         VALUES ($1, $2, 'Clients', 1, 'clients', 'pending', $3, '[\"fixture validation issue\"]'::jsonb),
+                ($4, $5, 'Clients', 1, 'clients', 'error', $3, NULL)",
+    )
+    .bind(&row)
+    .bind(&batch)
+    .bind(&stored_payload)
+    .bind(&unrelated_row)
+    .bind(&legacy_batch)
+    .execute(&db)
+    .await?;
+
+    let client = Client::new();
+    let detail = format!("/api/mdr/batches/{batch}");
+    let compliance = format!("{detail}/compliance-report");
+    let paths = [
+        "/api/mdr/batches",
+        &detail,
+        &compliance,
+        "/api/mdr/ops-health",
+    ];
+    for path in paths {
+        let url = format!("{base_url}{path}");
+        assert_eq!(
+            client.get(&url).send().await?.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        for token in [&guard, &supervisor] {
+            let denied = client.get(&url).bearer_auth(token).send().await?;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+            assert!(!denied.text().await?.contains(&filename), "{path}");
+        }
+    }
+    for token in [&admin, &superadmin] {
+        let mut payloads = Vec::new();
+        for path in paths {
+            let response = client
+                .get(format!("{base_url}{path}"))
+                .bearer_auth(token)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(
+                response
+                    .headers()
+                    .get("cache-control")
+                    .is_some_and(|value| {
+                        value
+                            .to_str()
+                            .is_ok_and(|directives| directives.contains("no-store"))
+                    }),
+                "{path}"
+            );
+            payloads.push(response.json::<Value>().await?);
+        }
+        let [list, detail, report, health] = payloads.as_slice() else {
+            unreachable!("expected one payload for each route");
+        };
+        assert!(list["items"]
+            .as_array()
+            .expect("batch list")
+            .iter()
+            .any(|item| item["id"] == batch));
+        assert_eq!(detail["id"], batch);
+        assert_eq!(detail["pending_rows"], 1);
+        assert_eq!(report["batch"]["id"], batch);
+        assert_eq!(report["validationIssueCount"], 1);
+        assert_eq!(
+            report["statusBreakdown"],
+            json!([{"status": "pending", "count": 1}])
+        );
+        assert!(!report.to_string().contains("fixtureOnlyRawValue"));
+        assert!(health["reviewingBatches"].as_i64().unwrap_or_default() >= 1);
+        assert!(
+            health["staleReviewingBatches24h"]
+                .as_i64()
+                .unwrap_or_default()
+                >= 1
+        );
+        assert!(health["errorRows"].as_i64().unwrap_or_default() >= 1);
+        assert_eq!(health["lastCommittedAt"], Value::Null);
+    }
+    let expected: String = sqlx::query_scalar(
+        "UPDATE mdr_import_batches SET committed_at = NOW() WHERE id = $1 RETURNING committed_at::TEXT",
+    )
+    .bind(&legacy_batch)
+    .fetch_one(&db)
+    .await?;
+    let response = client
+        .get(format!("{base_url}/api/mdr/ops-health"))
+        .bearer_auth(&admin)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().await?["lastCommittedAt"], expected);
+    Ok(())
+}
+
+#[tokio::test]
 async fn mdr_client_and_assignment_reads_enforce_roles_and_record_scope(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {

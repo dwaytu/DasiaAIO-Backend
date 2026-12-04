@@ -951,9 +951,9 @@ pub async fn get_mdr_ops_health(
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
     let last_committed_at: Option<String> = sqlx::query_scalar(
-        "SELECT committed_at::TEXT FROM mdr_import_batches WHERE status = 'committed' ORDER BY committed_at DESC NULLS LAST LIMIT 1",
+        "SELECT MAX(committed_at)::TEXT FROM mdr_import_batches WHERE status = 'committed'",
     )
-    .fetch_optional(pool.as_ref())
+    .fetch_one(pool.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
