@@ -113,16 +113,24 @@ async fn consent_grant_requires_audit_and_revocation_stops_tracking_during_audit
     )
     .execute(&db)
     .await?;
-    let revoked = revoke().send().await;
+    let revoked = revoke().send().await?;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let revoked: Value = revoked.json().await?;
+    assert_eq!(heartbeat().send().await?.status(), StatusCode::FORBIDDEN);
+    // Keep the audit destination blocked through a worker poll.
+    tokio::time::sleep(std::time::Duration::from_millis(5600)).await;
+    let queued: (String, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT id, occurred_at FROM tracking_revocation_audit_outbox
+         WHERE subject_user_id = $1 AND actor_user_id = $1",
+    )
+    .bind(&guard_id)
+    .fetch_one(&db)
+    .await?;
     sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT tracking_consent_fixture_reject_revoke")
         .execute(&db)
         .await?;
-    let revoked = revoked?;
-    assert_eq!(revoked.status(), StatusCode::OK);
-    let revoked: Value = revoked.json().await?;
     assert_eq!(revoked["locationTrackingConsent"], false);
     assert!(revoked["locationTrackingConsentRevokedAt"].is_string());
-    assert_eq!(heartbeat().send().await?.status(), StatusCode::FORBIDDEN);
     let stored = client.get(&consent).bearer_auth(&token).send().await?;
     assert_eq!(stored.status(), StatusCode::OK);
     let stored: Value = stored.json().await?;
@@ -134,6 +142,29 @@ async fn consent_grant_requires_audit_and_revocation_stops_tracking_during_audit
 
     assert_eq!(grant().send().await?.status(), StatusCode::OK);
     assert_eq!(revoke().send().await?.status(), StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM tracking_revocation_audit_outbox WHERE subject_user_id = $1",
+            )
+            .bind(&guard_id)
+            .fetch_one(&db)
+            .await?;
+            if pending == 0 {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await??;
+    let replayed_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT created_at FROM audit_logs WHERE id = $1 AND actor_user_id = $2",
+    )
+    .bind(&queued.0)
+    .bind(&guard_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(replayed_at, queued.1);
     let audit: Vec<String> = sqlx::query_scalar(
         "SELECT action_key FROM audit_logs
          WHERE actor_user_id = $1 AND entity_type = 'tracking_consent' AND entity_id = $1
@@ -146,6 +177,7 @@ async fn consent_grant_requires_audit_and_revocation_stops_tracking_during_audit
         audit,
         [
             "TRACKING_CONSENT_GRANTED",
+            "TRACKING_CONSENT_REVOKED",
             "TRACKING_CONSENT_GRANTED",
             "TRACKING_CONSENT_REVOKED"
         ]

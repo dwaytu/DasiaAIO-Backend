@@ -2447,6 +2447,28 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
             .map_err(|e| AppError::DatabaseError(format!("Failed to create audit index: {}", e)))?;
     }
 
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS tracking_revocation_audit_outbox (
+            id VARCHAR(36) PRIMARY KEY,
+            actor_user_id VARCHAR(36) REFERENCES users(id) ON DELETE SET NULL,
+            subject_user_id VARCHAR(36) NOT NULL,
+            occurred_at TIMESTAMPTZ NOT NULL,
+            source_ip VARCHAR(64),
+            user_agent TEXT,
+            metadata JSONB NOT NULL
+        )"#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Failed to initialize tracking revocation audit queue: {e}")))?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_tracking_revocation_audit_pending
+         ON tracking_revocation_audit_outbox (occurred_at, id)",
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Failed to index tracking revocation audit queue: {e}")))?;
+
     // Provenance ledger for the explicitly authorized capstone dataset. It tracks
     // generated IDs without adding presentation metadata to operational tables.
     sqlx::query(

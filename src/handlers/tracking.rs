@@ -2385,18 +2385,18 @@ pub async fn revoke_tracking_consent(
             ))
         })?;
 
-    // Persist the privacy decision before accessing the audit sink.
-    transaction
-        .commit()
-        .await
-        .map_err(tracking_consent_db_error)?;
-    if let Err(error) = record_tracking_consent_audit(
-        db.as_ref(),
-        &claims.sub,
-        "TRACKING_CONSENT_REVOKED",
-        &source_ip,
-        user_agent.as_deref(),
-        json!({
+    // Queue the audit in the same transaction without waiting for the audit sink.
+    sqlx::query(
+        r#"INSERT INTO tracking_revocation_audit_outbox (
+            id, actor_user_id, subject_user_id, occurred_at, source_ip, user_agent, metadata
+        ) VALUES ($1, $2, $2, $3, $4, $5, $6)"#,
+    )
+    .bind(utils::generate_id())
+    .bind(&claims.sub)
+    .bind(revoked_at)
+    .bind(source_ip)
+    .bind(user_agent)
+    .bind(json!({
             "previous": {
                 "granted": previous_state.granted,
                 "grantedAt": previous_state.granted_at,
@@ -2409,12 +2409,14 @@ pub async fn revoke_tracking_consent(
                 "revokedAt": revoked_at,
                 "updatedAt": updated_at,
             }
-        }),
-    )
+    }))
+    .execute(&mut *transaction)
     .await
-    {
-        tracing::error!(%error, "Tracking consent was revoked but the audit insert failed");
-    }
+    .map_err(tracking_consent_db_error)?;
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_consent_db_error)?;
 
     Ok(Json(json!({
         "message": "Location tracking consent revoked",

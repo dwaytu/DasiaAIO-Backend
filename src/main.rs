@@ -2113,6 +2113,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
     });
 
+    let tracking_consent_pool = db.clone();
+    tokio::spawn(async move {
+        services::tracking_consent_audit::run_tracking_consent_audit_loop(&tracking_consent_pool)
+            .await;
+    });
+
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", config.server_host, config.server_port))
             .await?;
