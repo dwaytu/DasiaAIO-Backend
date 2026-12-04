@@ -70,6 +70,133 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn mdr_client_and_assignment_reads_enforce_roles_and_record_scope(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let guard_id = create_fixture_user(&db, "guard", "fixture-only").await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let admin_id = create_fixture_user(&db, "admin", "fixture-only").await?;
+    let superadmin_id = create_fixture_user(&db, "superadmin", "fixture-only").await?;
+    let guard = build_token("guard", &guard_id);
+    let supervisor = build_token("supervisor", &supervisor_id);
+    let admin = build_token("admin", &admin_id);
+    let superadmin = build_token("superadmin", &superadmin_id);
+
+    let client_id = Uuid::new_v4().to_string();
+    let other_client_id = Uuid::new_v4().to_string();
+    let client_name = format!("Fictional MDR client {client_id}");
+    sqlx::query(
+        "INSERT INTO clients (id, name) VALUES ($1, $2), ($3, 'Fictional second MDR client')",
+    )
+    .bind(&client_id)
+    .bind(&client_name)
+    .bind(&other_client_id)
+    .execute(&db)
+    .await?;
+    let active_id = Uuid::new_v4().to_string();
+    let closed_id = Uuid::new_v4().to_string();
+    let unrelated_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO guard_assignments (id, guard_id, client_id, status)
+         VALUES ($1, $2, $3, 'active'), ($4, $2, $3, 'ended'), ($5, $2, $6, 'active')",
+    )
+    .bind(&active_id)
+    .bind(&guard_id)
+    .bind(&client_id)
+    .bind(&closed_id)
+    .bind(&unrelated_id)
+    .bind(&other_client_id)
+    .execute(&db)
+    .await?;
+    let transition_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO guard_status_transitions (id, guard_id, transition_type, previous_client_id, recorded_by)
+         VALUES ($1, $2, 'pulled_out', $3, $4)",
+    )
+    .bind(&transition_id)
+    .bind(&guard_id)
+    .bind(&client_id)
+    .bind(&admin_id)
+    .execute(&db)
+    .await?;
+
+    let api = Client::new();
+    let detail = format!("/api/clients/{client_id}");
+    let by_client = format!("/api/guard-assignments/by-client/{client_id}");
+    let lists: [(&str, &[&str], &[&str]); 4] = [
+        ("/api/clients", &[&client_id, &other_client_id], &[]),
+        (
+            "/api/guard-assignments",
+            &[&active_id, &unrelated_id],
+            &[&closed_id],
+        ),
+        (&by_client, &[&active_id, &closed_id], &[&unrelated_id]),
+        ("/api/guard-status-transitions", &[&transition_id], &[]),
+    ];
+    for path in lists
+        .iter()
+        .map(|(path, _, _)| *path)
+        .chain([detail.as_str()])
+    {
+        assert_eq!(
+            api.get(format!("{base_url}{path}")).send().await?.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        for token in [&guard, &supervisor] {
+            let denied = api
+                .get(format!("{base_url}{path}"))
+                .bearer_auth(token)
+                .send()
+                .await?;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+            let body = denied.text().await?;
+            assert!(
+                !body.contains(&client_id) && !body.contains(&guard_id),
+                "{path}"
+            );
+        }
+    }
+    for token in [&admin, &superadmin] {
+        for (path, visible, hidden) in lists {
+            let response = api
+                .get(format!("{base_url}{path}"))
+                .bearer_auth(token)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body: Value = response.json().await?;
+            let items = body["items"].as_array().expect("paginated list items");
+            for id in visible {
+                assert!(
+                    items.iter().any(|entry| entry["id"].as_str() == Some(id)),
+                    "{path}: missing {id}"
+                );
+            }
+            for id in hidden {
+                assert!(
+                    items.iter().all(|entry| entry["id"].as_str() != Some(id)),
+                    "{path}: exposed {id}"
+                );
+            }
+        }
+        let response = api
+            .get(format!("{base_url}{detail}"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await?;
+        assert_eq!(body["id"], client_id);
+        assert_eq!(body["name"], client_name);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn consent_grant_requires_audit_and_revocation_stops_tracking_during_audit_failure(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
