@@ -40,9 +40,17 @@ pub async fn create_ticket(
     headers: HeaderMap,
     Json(payload): Json<CreateSupportTicketRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    if payload.guard_id.is_empty() || payload.subject.is_empty() || payload.message.is_empty() {
+    if payload.guard_id.trim().is_empty()
+        || payload.subject.trim().is_empty()
+        || payload.message.trim().is_empty()
+    {
         return Err(AppError::BadRequest(
             "Guard ID, subject, and message are required".to_string(),
+        ));
+    }
+    if payload.subject.chars().count() > 255 {
+        return Err(AppError::BadRequest(
+            "Ticket subject must be at most 255 characters".into(),
         ));
     }
 

@@ -21,8 +21,6 @@ use crate::{
     utils,
 };
 
-
-
 fn validate_evaluation_rating(rating: f64) -> AppResult<()> {
     if !rating.is_finite() || !(1.0..=5.0).contains(&rating) {
         return Err(AppError::BadRequest(
@@ -138,7 +136,10 @@ pub async fn calculate_merit_score(
         .map_err(|e| AppError::DatabaseError(format!("Failed to save merit score: {e}")))?;
     }
 
-    Ok((StatusCode::OK, Json(merit_scorecard(db.as_ref(), inputs).await?)))
+    Ok((
+        StatusCode::OK,
+        Json(merit_scorecard(db.as_ref(), inputs).await?),
+    ))
 }
 
 pub async fn get_guard_merit_score(
@@ -173,7 +174,9 @@ pub async fn get_guard_performance_history(
         return Err(AppError::BadRequest("Unknown history category".to_string()));
     }
     if query.page.is_some_and(|page| page > i64::MAX / 50) {
-        return Err(AppError::BadRequest("Page number is out of range".to_string()));
+        return Err(AppError::BadRequest(
+            "Page number is out of range".to_string(),
+        ));
     }
     let guard_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND LOWER(BTRIM(role)) = 'guard')",
@@ -186,14 +189,24 @@ pub async fn get_guard_performance_history(
         return Err(AppError::NotFound("Guard not found".to_string()));
     }
     let (page, page_size, offset) = utils::resolve_pagination(
-        utils::PaginationQuery { page: query.page, page_size: query.page_size },
+        utils::PaginationQuery {
+            page: query.page,
+            page_size: query.page_size,
+        },
         20,
         50,
     );
-    let (total, items) =
-        guard_performance_history::list_history(db.as_ref(), &guard_id, category, page_size, offset)
-            .await?;
-    Ok(Json(json!({ "total": total, "page": page, "pageSize": page_size, "items": items })))
+    let (total, items) = guard_performance_history::list_history(
+        db.as_ref(),
+        &guard_id,
+        category,
+        page_size,
+        offset,
+    )
+    .await?;
+    Ok(Json(
+        json!({ "total": total, "page": page, "pageSize": page_size, "items": items }),
+    ))
 }
 
 pub async fn get_ranked_guards(
@@ -206,7 +219,11 @@ pub async fn get_ranked_guards(
         .into_iter()
         .enumerate()
         .map(|(index, (inputs, overall))| RankedGuardResponse {
-            rank: if overall.is_some() { (index + 1) as i32 } else { 0 },
+            rank: if overall.is_some() {
+                (index + 1) as i32
+            } else {
+                0
+            },
             attendance_percentage: inputs.attendance(),
             on_time_percentage: inputs.punctuality().unwrap_or_default(),
             has_punctuality_records: inputs.punctuality().is_some(),
@@ -322,7 +339,9 @@ pub async fn submit_guard_evaluation(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to load evaluator identity: {}", e)))?
-    .ok_or_else(|| AppError::Forbidden("Evaluator is no longer eligible to submit evaluations".to_string()))?;
+    .ok_or_else(|| {
+        AppError::Forbidden("Evaluator is no longer eligible to submit evaluations".to_string())
+    })?;
 
     let comment = payload
         .comment
@@ -419,7 +438,9 @@ pub async fn get_overtime_candidates(
         .take(20)
         .collect();
 
-    Ok(Json(json!({ "total": candidates.len(), "candidates": candidates })))
+    Ok(Json(
+        json!({ "total": candidates.len(), "candidates": candidates }),
+    ))
 }
 
 #[cfg(test)]
@@ -521,10 +542,13 @@ mod tests {
         assert!(rankings[2]["attendancePercentage"].is_null());
         assert_eq!(rankings[2]["hasPunctualityRecords"], false);
 
-        let Json(unreviewed) =
-            get_guard_merit_score(State(db.clone()), headers.clone(), Path("unreviewed".into()))
-                .await
-                .unwrap();
+        let Json(unreviewed) = get_guard_merit_score(
+            State(db.clone()),
+            headers.clone(),
+            Path("unreviewed".into()),
+        )
+        .await
+        .unwrap();
         assert!(matches!(unreviewed.score_basis, MeritScoreBasis::NotScored));
         assert!(unreviewed.overall_score.is_none());
         assert_eq!(unreviewed.attendance_score, 100.0);
@@ -536,13 +560,18 @@ mod tests {
         assert_eq!(scorecard.stats.evaluations, 2);
         assert_eq!(scorecard.stats.average_rating, 4.5);
         assert_eq!(scorecard.overall_score, Some(96.5));
-        assert!(matches!(scorecard.score_basis, MeritScoreBasis::WeightedMerit));
+        assert!(matches!(
+            scorecard.score_basis,
+            MeritScoreBasis::WeightedMerit
+        ));
 
         for (guard_id, expected_score) in [("reviewed", Some(96.5)), ("unreviewed", None)] {
             let (status, Json(calculated)) = calculate_merit_score(
                 State(db.clone()),
                 headers.clone(),
-                Json(CalculateMeritScoreRequest { guard_id: guard_id.to_string() }),
+                Json(CalculateMeritScoreRequest {
+                    guard_id: guard_id.to_string(),
+                }),
             )
             .await
             .unwrap();
@@ -557,7 +586,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             persisted,
-            vec![("reviewed".to_string(), 96.5), ("unreviewed".to_string(), 100.0)],
+            vec![
+                ("reviewed".to_string(), 96.5),
+                ("unreviewed".to_string(), 100.0)
+            ],
         );
     }
 
@@ -587,14 +619,21 @@ mod tests {
             "INSERT INTO client_evaluations (id, guard_id, evaluator_name, rating, comment) VALUES
              ('review-concern', 'target', 'Fixture Reviewer', 2, 'Recorded review comment'),
              ('review-positive', 'target', 'Fixture Reviewer', 5, 'Recorded positive comment')",
-        ).execute(&pool).await.unwrap();
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let db = Arc::new(pool);
         let read_history = |role: &str, category: &str, page, page_size| {
-            let token = utils::generate_access_token("target", "target@example.test", role, true).unwrap();
+            let token =
+                utils::generate_access_token("target", "target@example.test", role, true).unwrap();
             let mut headers = HeaderMap::new();
             headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-            let uri = format!("/api/merit/history/target?category={category}&page={page}&page_size={page_size}")
-                .parse().unwrap();
+            let uri = format!(
+                "/api/merit/history/target?category={category}&page={page}&page_size={page_size}"
+            )
+            .parse()
+            .unwrap();
             get_guard_performance_history(
                 State(db.clone()),
                 headers,
@@ -615,7 +654,15 @@ mod tests {
         let Json(on_time) = read_history("superadmin", "on_time", 1, 20).await.unwrap();
         assert_eq!(on_time["total"], 1);
         assert_eq!(on_time["items"][0]["status"], "on_time");
-        assert_eq!(guard_performance_history::activity_counts(&db, "target").await.unwrap(), (1, 1, 1, 1));
-        assert!(matches!(read_history("guard", "concerns", 1, 20).await, Err(AppError::Forbidden(_))));
+        assert_eq!(
+            guard_performance_history::activity_counts(&db, "target")
+                .await
+                .unwrap(),
+            (1, 1, 1, 1)
+        );
+        assert!(matches!(
+            read_history("guard", "concerns", 1, 20).await,
+            Err(AppError::Forbidden(_))
+        ));
     }
 }

@@ -7,7 +7,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +19,10 @@ use tokio::sync::broadcast;
 use crate::{
     error::{AppError, AppResult},
     handlers::guard_replacement,
+    location::{
+        haversine_km, parse_polygon_points, point_in_polygon, required_accuracy_meters,
+        tracking_accuracy_mode, GeofenceVertex,
+    },
     middleware::authz,
     utils,
 };
@@ -33,30 +37,8 @@ const DEFAULT_GUARD_RETENTION_WINDOW_MINUTES: i64 = 1440;
 const MOVING_SPEED_THRESHOLD_KPH: f64 = 2.0;
 const MAX_GEOFENCE_RADIUS_KM: f64 = 25.0;
 
-fn tracking_accuracy_mode() -> String {
-    std::env::var("TRACKING_ACCURACY_MODE")
-        .unwrap_or_else(|_| "balanced".to_string())
-        .to_lowercase()
-}
-
-fn parse_env_f64(key: &str) -> Option<f64> {
-    std::env::var(key).ok().and_then(|v| v.parse::<f64>().ok())
-}
-
 fn parse_env_i64(key: &str) -> Option<i64> {
     std::env::var(key).ok().and_then(|v| v.parse::<i64>().ok())
-}
-
-pub(crate) fn required_accuracy_meters() -> f64 {
-    if let Some(value) = parse_env_f64("TRACKING_REQUIRED_ACCURACY_METERS") {
-        return value;
-    }
-
-    if tracking_accuracy_mode() == "balanced" {
-        35.0
-    } else {
-        20.0
-    }
 }
 
 fn person_recency_minutes() -> i64 {
@@ -380,13 +362,6 @@ pub struct CreateClientSiteWithGeofenceRequest {
     pub geofence_radius_km: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GeofenceVertex {
-    pub latitude: f64,
-    pub longitude: f64,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
@@ -555,46 +530,6 @@ fn derive_movement_status(
     }
 }
 
-pub(crate) fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let earth_radius_km = 6371.0_f64;
-    let d_lat = (lat2 - lat1).to_radians();
-    let d_lon = (lon2 - lon1).to_radians();
-    let a = (d_lat / 2.0).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
-    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
-    earth_radius_km * c
-}
-
-pub(crate) fn point_in_polygon(latitude: f64, longitude: f64, vertices: &[GeofenceVertex]) -> bool {
-    if vertices.len() < 3 {
-        return false;
-    }
-
-    let mut inside = false;
-    let mut prev_idx = vertices.len() - 1;
-
-    for (idx, vertex) in vertices.iter().enumerate() {
-        let prev = &vertices[prev_idx];
-        let intersect = ((vertex.longitude > longitude) != (prev.longitude > longitude))
-            && (latitude
-                < (prev.latitude - vertex.latitude) * (longitude - vertex.longitude)
-                    / (prev.longitude - vertex.longitude)
-                    + vertex.latitude);
-
-        if intersect {
-            inside = !inside;
-        }
-
-        prev_idx = idx;
-    }
-
-    inside
-}
-
-pub(crate) fn parse_polygon_points(value: Option<serde_json::Value>) -> Option<Vec<GeofenceVertex>> {
-    value.and_then(|raw| serde_json::from_value::<Vec<GeofenceVertex>>(raw).ok())
-}
-
 fn validate_geofence_payload(
     payload: &UpsertGeofenceZoneRequest,
 ) -> AppResult<(String, Option<f64>, Option<serde_json::Value>, bool)> {
@@ -678,9 +613,33 @@ struct RecentTrackPoint {
     recorded_at: DateTime<Utc>,
 }
 
+#[derive(Default)]
 struct GeofenceEvaluationResult {
     transitions: Vec<serde_json::Value>,
     automatic_check_ins: Vec<serde_json::Value>,
+}
+
+async fn evaluate_recorded_point(
+    db: &PgPool,
+    entity_type: &str,
+    entity_id: &str,
+    label: Option<&str>,
+    precise_heartbeat_id: Option<&str>,
+) -> GeofenceEvaluationResult {
+    match evaluate_geofence_transitions(db, entity_type, entity_id, label, precise_heartbeat_id)
+        .await
+    {
+        Ok(result) => {
+            if !result.transitions.is_empty() {
+                publish_tracking_event("geofence_transition");
+            }
+            result
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Location recorded but geofence evaluation failed");
+            GeofenceEvaluationResult::default()
+        }
+    }
 }
 
 async fn auto_check_in_for_site(
@@ -718,14 +677,20 @@ async fn auto_check_in_for_site(
             AppError::DatabaseError(format!("Failed to parse geofenced shift: {}", e))
         })?;
 
-        let result = match guard_replacement::record_check_in(db, guard_id, &shift_id, "geofence").await {
-            Ok(result) => result,
-            Err(AppError::Conflict(_) | AppError::Forbidden(_) | AppError::BadRequest(_) | AppError::NotFound(_)) => continue,
-            Err(error) => {
-                tracing::warn!(%error, "Automatic check-in evaluation failed");
-                continue;
-            }
-        };
+        let result =
+            match guard_replacement::record_check_in(db, guard_id, &shift_id, "geofence").await {
+                Ok(result) => result,
+                Err(
+                    AppError::Conflict(_)
+                    | AppError::Forbidden(_)
+                    | AppError::BadRequest(_)
+                    | AppError::NotFound(_),
+                ) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "Automatic check-in evaluation failed");
+                    continue;
+                }
+            };
         if result.already_recorded {
             continue;
         }
@@ -1831,7 +1796,8 @@ pub async fn get_guard_history(
         "points": points,
     });
     if params.road_match == Some(true) {
-        history["roadSegments"] = json!(crate::services::road_matching::match_guard_history(&points).await);
+        history["roadSegments"] =
+            json!(crate::services::road_matching::match_guard_history(&points).await);
     }
     Ok(Json(history))
 }
@@ -3056,8 +3022,12 @@ pub async fn guard_heartbeat(
         ));
     }
 
-    let consent_state = get_location_tracking_consent_state(db.as_ref(), &claims.sub).await?;
-    if !consent_state.granted {
+    // Grant and revocation take the same lock. Keep it until the point commits.
+    let mut transaction = db.begin().await.map_err(tracking_consent_db_error)?;
+    if !lock_tracking_consent_state(&mut transaction, &claims.sub)
+        .await?
+        .granted
+    {
         return Ok((
             StatusCode::FORBIDDEN,
             Json(tracking_consent_required_payload(true)),
@@ -3121,8 +3091,9 @@ pub async fn guard_heartbeat(
     let recorded_at: DateTime<Utc> = sqlx::query_scalar(
         r#"INSERT INTO tracking_points (
             id, entity_type, entity_id, user_id, label, status, latitude, longitude, heading, speed_kph,
-            accuracy_meters, created_by, received_via_heartbeat
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true)
+            accuracy_meters, created_by, received_via_heartbeat, recorded_at, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true,
+                     statement_timestamp(), statement_timestamp())
            RETURNING recorded_at"#,
     )
     .bind(&tracking_id)
@@ -3137,15 +3108,23 @@ pub async fn guard_heartbeat(
     .bind(payload.speed_kph)
     .bind(payload.accuracy_meters)
     .bind(&claims.sub)
-    .fetch_one(db.as_ref())
+    .fetch_one(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to record location heartbeat: {}", e)))?;
+    transaction
+        .commit()
+        .await
+        .map_err(tracking_consent_db_error)?;
 
     let precise_heartbeat_id = (sample_accuracy.is_finite()
         && sample_accuracy > 0.0
         && sample_accuracy <= required_accuracy
         && !matches!(
-            heartbeat_status.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+            heartbeat_status
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
             "approximate" | "network" | "presentation_checkpoint"
         ))
     .then_some(tracking_id.as_str());
@@ -3153,22 +3132,16 @@ pub async fn guard_heartbeat(
     // The position is already committed. Attendance and notifications must not hide it
     // from the map or turn a successful location update into a client delivery failure.
     let evaluation = if precise_heartbeat_id.is_some() && is_guard_entity(entity_type) {
-        match evaluate_geofence_transitions(
-            db.as_ref(), entity_type, &claims.sub, guard_label, precise_heartbeat_id,
-        ).await {
-            Ok(result) => {
-                if !result.transitions.is_empty() {
-                    publish_tracking_event("geofence_transition");
-                }
-                Some(result)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Location recorded but geofence evaluation failed");
-                None
-            }
-        }
+        evaluate_recorded_point(
+            db.as_ref(),
+            entity_type,
+            &claims.sub,
+            guard_label,
+            precise_heartbeat_id,
+        )
+        .await
     } else {
-        None
+        GeofenceEvaluationResult::default()
     };
 
     Ok((
@@ -3179,8 +3152,8 @@ pub async fn guard_heartbeat(
             "approximate": is_ip_based_approximate,
             "trackingId": tracking_id,
             "recordedAt": recorded_at,
-            "geofenceEvents": evaluation.as_ref().map(|result| result.transitions.as_slice()).unwrap_or_default(),
-            "automaticCheckIns": evaluation.as_ref().map(|result| result.automatic_check_ins.as_slice()).unwrap_or_default(),
+            "geofenceEvents": evaluation.transitions,
+            "automaticCheckIns": evaluation.automatic_check_ins,
         })),
     ))
 }
@@ -3210,15 +3183,18 @@ pub async fn create_tracking_point(
         enforce_vehicle_tracking_producer_scope(&actor_role)?;
     }
 
-    if is_guard_entity(&entity_type) {
+    let mut consent_transaction = if is_guard_entity(&entity_type) {
         if !claims.legal_consent_accepted {
             return Err(AppError::Forbidden(
                 "Legal consent required. Please accept Terms of Agreement to continue.".to_string(),
             ));
         }
 
-        let consent_state = get_location_tracking_consent_state(db.as_ref(), &claims.sub).await?;
-        if !consent_state.granted {
+        let mut transaction = db.begin().await.map_err(tracking_consent_db_error)?;
+        if !lock_tracking_consent_state(&mut transaction, &claims.sub)
+            .await?
+            .granted
+        {
             return Ok((
                 StatusCode::FORBIDDEN,
                 Json(tracking_consent_required_payload(
@@ -3242,7 +3218,10 @@ pub async fn create_tracking_point(
                 })),
             ));
         }
-    }
+        Some(transaction)
+    } else {
+        None
+    };
 
     validate_coordinates(payload.latitude, payload.longitude)?;
 
@@ -3253,10 +3232,12 @@ pub async fn create_tracking_point(
         None
     };
 
-    sqlx::query(
+    let insert_point = sqlx::query(
         r#"INSERT INTO tracking_points (
-            id, entity_type, entity_id, user_id, label, status, latitude, longitude, heading, speed_kph, accuracy_meters, created_by
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
+            id, entity_type, entity_id, user_id, label, status, latitude, longitude, heading,
+            speed_kph, accuracy_meters, created_by, recorded_at, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                     statement_timestamp(), statement_timestamp())"#,
     )
     .bind(&tracking_id)
     .bind(&entity_type)
@@ -3269,24 +3250,28 @@ pub async fn create_tracking_point(
     .bind(payload.heading)
     .bind(payload.speed_kph)
     .bind(payload.accuracy_meters)
-    .bind(&claims.sub)
-    .execute(db.as_ref())
-    .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to create tracking point: {}", e)))?;
+    .bind(&claims.sub);
+    match consent_transaction.as_mut() {
+        Some(transaction) => insert_point.execute(&mut **transaction).await,
+        None => insert_point.execute(db.as_ref()).await,
+    }
+    .map_err(|e| AppError::DatabaseError(format!("Failed to create tracking point: {e}")))?;
+    if let Some(transaction) = consent_transaction {
+        transaction
+            .commit()
+            .await
+            .map_err(tracking_consent_db_error)?;
+    }
 
-    let geofence_evaluation = evaluate_geofence_transitions(
+    publish_tracking_event("tracking_point_created");
+    let geofence_evaluation = evaluate_recorded_point(
         db.as_ref(),
         &entity_type,
         entity_id,
         payload.label.as_deref(),
         None,
     )
-    .await?;
-
-    publish_tracking_event("tracking_point_created");
-    if !geofence_evaluation.transitions.is_empty() {
-        publish_tracking_event("geofence_transition");
-    }
+    .await;
 
     Ok((
         StatusCode::CREATED,
@@ -3354,21 +3339,82 @@ mod tests {
     use super::{
         classify_guard_presence_at, derive_schedule_status, derive_tracking_source,
         enforce_person_tracking_producer_scope, enforce_vehicle_tracking_producer_scope,
-        point_in_polygon, reject_query_string_ws_token, GeofenceVertex, TrackingWsAuthQuery,
+        reject_query_string_ws_token, TrackingWsAuthQuery,
     };
     use chrono::{Duration, Utc};
 
     use crate::error::AppError;
 
-    #[test]
-    fn sloped_geofence_edges_work_in_either_winding_order() {
-        let mut vertices = [(0.0, 0.0), (2.0, 1.0), (0.0, 2.0)]
-            .map(|(latitude, longitude)| GeofenceVertex { latitude, longitude });
-        for _ in 0..2 {
-            assert!(point_in_polygon(0.8, 0.6, &vertices));
-            assert!(!point_in_polygon(1.6, 0.6, &vertices));
-            vertices.reverse();
-        }
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL and a fixture JWT secret"]
+    async fn create_tracking_point_keeps_committed_point_when_geofence_query_fails(
+        pool: sqlx::PgPool,
+    ) -> crate::error::AppResult<()> {
+        use super::{create_tracking_point, TrackPointRequest};
+        use axum::{extract::State, http, Json};
+        use std::sync::Arc;
+
+        // Limit this fixture to the write tables. The subsequent geofence lookup
+        // fails because the fixture has no client_sites table.
+        sqlx::raw_sql(
+            r#"CREATE TABLE users (
+                   id text PRIMARY KEY, location_tracking_consent boolean NOT NULL,
+                   location_tracking_consent_granted_at timestamptz,
+                   location_tracking_consent_revoked_at timestamptz,
+                   location_tracking_consent_updated_at timestamptz
+               );
+               INSERT INTO users (id, location_tracking_consent) VALUES ('fixture-guard', true);
+               CREATE TABLE tracking_points (
+                   id text PRIMARY KEY, entity_type text NOT NULL, entity_id text NOT NULL,
+                   user_id text REFERENCES users(id), label text, status text,
+                   latitude double precision NOT NULL, longitude double precision NOT NULL,
+                   heading double precision, speed_kph double precision,
+                   accuracy_meters double precision, created_by text, recorded_at timestamptz NOT NULL,
+                   created_at timestamptz
+               );"#,
+        )
+        .execute(&pool)
+        .await
+        .map_err(super::tracking_consent_db_error)?;
+
+        let token = crate::utils::generate_access_token(
+            "fixture-guard",
+            "fixture-guard@example.test",
+            "guard",
+            true,
+        )?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("valid header"),
+        );
+        let (status, Json(body)) = create_tracking_point(
+            State(Arc::new(pool.clone())),
+            headers,
+            Json(TrackPointRequest {
+                entity_type: "guard".into(),
+                entity_id: "fixture-guard".into(),
+                label: None,
+                status: Some("active".into()),
+                latitude: 7.0,
+                longitude: 125.0,
+                heading: None,
+                speed_kph: None,
+                accuracy_meters: Some(8.0),
+            }),
+        )
+        .await?;
+
+        assert_eq!(status, http::StatusCode::CREATED);
+        assert_eq!(body["geofenceEvents"], serde_json::json!([]));
+        assert_eq!(body["automaticCheckIns"], serde_json::json!([]));
+        let stored_id: String =
+            sqlx::query_scalar("SELECT id FROM tracking_points WHERE user_id = 'fixture-guard'")
+                .fetch_one(&pool)
+                .await
+                .map_err(super::tracking_consent_db_error)?;
+        assert_eq!(body["trackingId"], stored_id);
+        Ok(())
     }
 
     #[test]

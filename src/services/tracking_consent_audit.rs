@@ -1,5 +1,5 @@
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::{interval, MissedTickBehavior};
 
 async fn publish_pending_revocations(db: &PgPool) -> Result<(), sqlx::Error> {
@@ -28,13 +28,15 @@ async fn publish_pending_revocations(db: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-pub async fn run_tracking_consent_audit_loop(db: &PgPool) {
+pub async fn run_tracking_consent_audit_loop(
+    db: Arc<PgPool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut polls = interval(Duration::from_secs(5));
     polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut delivery_failed = false;
-    loop {
-        polls.tick().await;
-        match publish_pending_revocations(db).await {
+    while crate::shutdown::wait_for_tick(&mut shutdown, polls.tick()).await {
+        match publish_pending_revocations(&db).await {
             Ok(()) => delivery_failed = false,
             Err(error) => {
                 if !delivery_failed {

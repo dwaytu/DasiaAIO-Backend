@@ -5,7 +5,7 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Row};
 use std::sync::Arc;
 
 use crate::{
@@ -43,15 +43,25 @@ pub struct DtrRecord {
     pub late_minutes: Option<i32>,
     pub total_hours: Option<f64>,
     pub status: String,
-    #[serde(skip)]
-    pub total_count: i64,
 }
 
 const VALID_STATUSES: &[&str] = &[
-    "scheduled", "awaiting_check_in", "missed_check_in", "attendance_unverified",
-    "checked_in", "in_progress", "active", "completed", "absent", "no_show",
-    "early_checkout_review", "partial_shift_worked", "authorized_early_release",
-    "emergency_departure", "cancelled", "canceled",
+    "scheduled",
+    "awaiting_check_in",
+    "missed_check_in",
+    "attendance_unverified",
+    "checked_in",
+    "in_progress",
+    "active",
+    "completed",
+    "absent",
+    "no_show",
+    "early_checkout_review",
+    "partial_shift_worked",
+    "authorized_early_release",
+    "emergency_departure",
+    "cancelled",
+    "canceled",
 ];
 
 fn normalize_date(value: Option<String>, field: &str) -> AppResult<Option<String>> {
@@ -123,7 +133,7 @@ pub async fn get_dtr_report(
         200,
     );
 
-    let rows = sqlx::query_as::<_, DtrRecord>(
+    let rows = sqlx::query(
         r#"
         WITH dtr_base AS (
             SELECT
@@ -157,29 +167,19 @@ pub async fn get_dtr_report(
               AND ($2::DATE IS NULL OR s.start_time >= ($2::DATE::timestamp AT TIME ZONE 'Asia/Manila'))
               AND ($3::DATE IS NULL OR s.start_time < (($3::DATE + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila'))
               AND ($4::TEXT IS NULL OR s.client_site ILIKE '%' || $4 || '%')
+        ), filtered AS (
+            SELECT * FROM dtr_base
+            WHERE ($5::TEXT IS NULL OR status = $5
+                OR ($5 = 'checked_in' AND status IN ('in_progress', 'active')))
+        ), page_rows AS (
+            SELECT * FROM filtered
+            ORDER BY scheduled_start DESC, guard_name ASC, shift_id
+            LIMIT $6 OFFSET $7
         )
-        SELECT
-            shift_id,
-            attendance_id,
-            guard_id,
-            guard_name,
-            client_site,
-            scheduled_start,
-            scheduled_end,
-            actual_check_in,
-            actual_check_out,
-            verified_check_in,
-            verified_check_out,
-            verified_hours,
-            late_minutes,
-            total_hours,
-            status,
-            COUNT(*) OVER() AS total_count
-        FROM dtr_base
-        WHERE ($5::TEXT IS NULL OR status = $5
-            OR ($5 = 'checked_in' AND status IN ('in_progress', 'active')))
-        ORDER BY scheduled_start DESC, guard_name ASC, shift_id
-        LIMIT $6 OFFSET $7
+        SELECT page_rows.*, totals.total_count
+        FROM (SELECT COUNT(*) AS total_count FROM filtered) totals
+        LEFT JOIN page_rows ON TRUE
+        ORDER BY page_rows.scheduled_start DESC, page_rows.guard_name ASC, page_rows.shift_id
         "#,
     )
     .bind(&guard_id)
@@ -191,9 +191,25 @@ pub async fn get_dtr_report(
     .bind(offset)
     .fetch_all(db.as_ref())
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to generate DTR report: {}", e)))?;
+    .map_err(report_error)?;
 
-    let total = rows.first().map(|row| row.total_count).unwrap_or(0);
+    let total: i64 = rows
+        .first()
+        .map(|row| row.try_get("total_count"))
+        .transpose()
+        .map_err(report_error)?
+        .unwrap_or(0);
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        // The count row remains even when the requested page is empty.
+        if row
+            .try_get::<Option<&str>, _>("shift_id")
+            .map_err(report_error)?
+            .is_some()
+        {
+            items.push(DtrRecord::from_row(&row).map_err(report_error)?);
+        }
+    }
     Ok(Json(serde_json::json!({
         "total": total,
         "page": page,
@@ -205,8 +221,12 @@ pub async fn get_dtr_report(
             "site": site,
             "status": status,
         },
-        "items": rows,
+        "items": items,
     })))
+}
+
+fn report_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Failed to generate DTR report: {error}"))
 }
 
 #[cfg(test)]

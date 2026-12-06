@@ -1900,6 +1900,152 @@ async fn trip_lifecycle_validates_allocation_roles_and_completion_state(
 }
 
 #[tokio::test]
+async fn auth_code_replacement_and_verification_share_a_single_current_record(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let user = create_fixture_user(&db, "guard", "fixture").await?;
+    let email: String =
+        sqlx::query_scalar("UPDATE users SET verified = FALSE WHERE id = $1 RETURNING email")
+            .bind(&user)
+            .fetch_one(&db)
+            .await?;
+
+    for operation in ["resend-code", "forgot-password"] {
+        let first = client
+            .post(format!("{url}/api/{operation}"))
+            .json(&json!({ "email": email }));
+        let second = client
+            .post(format!("{url}/api/auth/{operation}"))
+            .json(&json!({ "email": email }));
+        let (first, second) = tokio::join!(first.send(), second.send());
+        let first = response_json(first?.error_for_status()?).await;
+        let second = response_json(second?.error_for_status()?).await;
+        assert_eq!(first, second);
+        assert!(first["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("If the account exists")));
+    }
+
+    let reset: (i64, bool) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(BOOL_AND(LENGTH(token) = 64), FALSE)
+         FROM password_reset_tokens WHERE user_id = $1 AND is_used = FALSE",
+    )
+    .bind(&user)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(reset, (1, true));
+    let codes: Vec<String> =
+        sqlx::query_scalar("SELECT code FROM verifications WHERE user_id = $1")
+            .bind(&user)
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(codes.len(), 1);
+
+    let verify = client
+        .post(format!("{url}/api/auth/verify"))
+        .json(&json!({ "email": email, "code": codes[0] }))
+        .send()
+        .await?;
+    assert_eq!(verify.status(), StatusCode::OK);
+    let account: (bool, i64) = sqlx::query_as(
+        "SELECT verified, (SELECT COUNT(*) FROM verifications WHERE user_id = u.id)
+         FROM users u WHERE u.id = $1",
+    )
+    .bind(&user)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(account, (true, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mission_status_alias_preserves_vehicle_state_and_rejects_invalid_writes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (url, db) = connect_fixture().await?;
+    let client = Client::new();
+    let driver = create_fixture_user(&db, "guard", "fixture").await?;
+    let staff = create_fixture_user(&db, "supervisor", "fixture").await?;
+    let inactive = create_fixture_user(&db, "guard", "fixture").await?;
+    sqlx::query("UPDATE users SET status = 'inactive' WHERE id = $1")
+        .bind(&inactive)
+        .execute(&db)
+        .await?;
+    let staff_token = build_token("supervisor", &staff);
+    let guard_token = build_token("guard", &driver);
+    let car = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO armored_cars
+             (id, license_plate, plate_number, vin, model, manufacturer, capacity_kg, status)
+         VALUES ($1, $1, $1, $1, 'Fixture', 'Fixture', 1000, 'in_transit')",
+    )
+    .bind(&car)
+    .execute(&db)
+    .await?;
+    let first = Uuid::new_v4().to_string();
+    let second = Uuid::new_v4().to_string();
+    for trip in [&first, &second] {
+        sqlx::query(
+            "INSERT INTO trips (id, car_id, driver_id, start_time, status)
+             VALUES ($1, $2, $3, NOW(), 'in_progress')",
+        )
+        .bind(trip)
+        .bind(&car)
+        .bind(&driver)
+        .execute(&db)
+        .await?;
+    }
+    let update = |trip: &str, status: &str, token: &str| {
+        client
+            .put(format!("{url}/api/analytics/mission-status"))
+            .bearer_auth(token)
+            .json(&json!({ "mission_id": trip, "status": status }))
+    };
+    let missing = Uuid::new_v4().to_string();
+    for (trip, status, token, expected) in [
+        (&first, "completed", &guard_token, StatusCode::FORBIDDEN),
+        (&first, "unknown", &staff_token, StatusCode::BAD_REQUEST),
+        (&missing, "completed", &staff_token, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(update(trip, status, token).send().await?.status(), expected);
+    }
+    let assigning = client
+        .post(format!("{url}/api/trip-management/assign-driver"))
+        .bearer_auth(&staff_token)
+        .json(&json!({ "trip_id": first, "driver_id": inactive }))
+        .send()
+        .await?;
+    assert_eq!(assigning.status(), StatusCode::BAD_REQUEST);
+    let before: (String, String) =
+        sqlx::query_as("SELECT status, driver_id FROM trips WHERE id = $1")
+            .bind(&first)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(before, ("in_progress".into(), driver));
+
+    for (trip, vehicle_status) in [(&first, "in_transit"), (&second, "available")] {
+        let response = update(trip, "completed", &staff_token).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["success"], true);
+        let saved: (String, String) = sqlx::query_as(
+            "SELECT t.status, c.status FROM trips t JOIN armored_cars c ON c.id = t.car_id
+             WHERE t.id = $1",
+        )
+        .bind(trip)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(saved, ("completed".into(), vehicle_status.into()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reporting_routes_enforce_staff_scope_and_attendance_ownership(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
@@ -2017,7 +2163,7 @@ async fn profile_photo_aliases_protect_writes_and_validate_media_type(
     let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
     let owner_token = build_token("guard", &owner);
     let other_token = build_token("guard", &other);
-    let photo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/Yo3g4sAAAAASUVORK5CYII=";
+    let photo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQMgn7DwAClAGcHVtGXwAAAABJRU5ErkJggg==";
     let stored = || async {
         sqlx::query_scalar::<_, Option<String>>("SELECT profile_photo FROM users WHERE id = $1")
             .bind(&owner)
@@ -2047,7 +2193,27 @@ async fn profile_photo_aliases_protect_writes_and_validate_media_type(
         );
         assert!(stored().await?.is_none());
         assert_eq!(
-            put(&owner_token, photo).send().await?.status(),
+            put(&owner_token, "data:image/png;base64,SGVsbG8=")
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(stored().await?.is_none());
+        let padded = format!(
+            "{}{}",
+            json!({"profilePhoto": photo}),
+            " ".repeat(1024 * 1024)
+        );
+        assert_eq!(
+            client
+                .put(&endpoint)
+                .bearer_auth(&owner_token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(padded)
+                .send()
+                .await?
+                .status(),
             StatusCode::OK
         );
         assert_eq!(
@@ -2779,6 +2945,51 @@ async fn notification_inbox_preserves_recipient_state_across_role_boundaries(
         StatusCode::FORBIDDEN
     );
     assert!(!read_status().await?);
+    sqlx::query(
+        "INSERT INTO notifications (id, user_id, title, message, type, read, created_at)
+         SELECT md5($1::text || serial), $1, 'Older fixture item', 'Fictional inbox history',
+                'info', false, NOW() - INTERVAL '1 day'
+         FROM generate_series(1, 51) serial",
+    )
+    .bind(&owner)
+    .execute(&db)
+    .await?;
+
+    let receive = |cursor: Option<&str>| {
+        let request = client.get(&inbox).bearer_auth(&owner_token);
+        match cursor {
+            Some(cursor) => request.query(&[("pageSize", "50"), ("cursor", cursor)]),
+            None => request.query(&[("pageSize", "50")]),
+        }
+    };
+    let first = response_json(receive(None).send().await?.error_for_status()?).await;
+    let cursor = first["nextCursor"].as_str().ok_or("missing cursor")?;
+    let second = response_json(receive(Some(cursor)).send().await?.error_for_status()?).await;
+    let first_items = first["notifications"].as_array().ok_or("missing page")?;
+    let second_items = second["notifications"].as_array().ok_or("missing tail")?;
+    assert_eq!(first_items.len(), 50);
+    assert_eq!(second_items.len(), 2);
+    assert!(second["nextCursor"].is_null());
+    let unique: std::collections::HashSet<_> = first_items
+        .iter()
+        .chain(second_items)
+        .map(|notification| notification["id"].as_str().expect("notification id"))
+        .collect();
+    assert_eq!(unique.len(), 52);
+    assert_eq!(first["unreadCount"], 52);
+    assert_eq!(second["unreadCount"], first["unreadCount"]);
+
+    let preview = response_json(
+        client
+            .get(&inbox)
+            .bearer_auth(&owner_token)
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert_eq!(preview["notifications"].as_array().map(Vec::len), Some(50));
+    assert!(preview.get("nextCursor").is_none());
     Ok(())
 }
 

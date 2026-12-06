@@ -67,7 +67,7 @@ fn date_filter(value: Option<String>, label: &str) -> AppResult<Option<String>> 
 }
 
 async fn record_force_allocation(
-    db: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor_user_id: &str,
     actor_role: &str,
     allocation_id: &str,
@@ -92,7 +92,7 @@ async fn record_force_allocation(
         "actorRole": utils::normalize_role(actor_role),
         "override": "permit_and_training_only",
     }))
-    .execute(db)
+    .execute(&mut **tx)
     .await
     .map_err(|error| {
         AppError::DatabaseError(format!("Failed to audit firearm override: {error}"))
@@ -206,13 +206,9 @@ pub async fn issue_firearm(
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to update firearm: {}", e)))?;
 
-    transaction.commit().await.map_err(|error| {
-        AppError::DatabaseError(format!("Failed to commit firearm allocation: {error}"))
-    })?;
-
     if force {
         record_force_allocation(
-            db.as_ref(),
+            &mut transaction,
             &claims.sub,
             &claims.role,
             &allocation_id,
@@ -221,6 +217,10 @@ pub async fn issue_firearm(
         )
         .await?;
     }
+
+    transaction.commit().await.map_err(|error| {
+        AppError::DatabaseError(format!("Failed to commit firearm allocation: {error}"))
+    })?;
 
     Ok((
         StatusCode::CREATED,
@@ -445,7 +445,7 @@ pub async fn get_eligible_guards(
         200,
     );
     let search = normalized_filter(query.search);
-        let total: i64 = sqlx::query_scalar(
+    let total: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*)::BIGINT
            FROM users
            WHERE LOWER(BTRIM(role)) = 'guard'

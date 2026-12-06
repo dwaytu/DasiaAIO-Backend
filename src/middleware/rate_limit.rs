@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
-    extract::State,
-    http::{header, HeaderMap, HeaderValue, Method, Request},
+    extract::{MatchedPath, State},
+    http::{HeaderMap, Method, Request},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -18,7 +18,42 @@ use crate::error::{AppError, AppResult};
 pub struct RateLimiter {
     max_requests: usize,
     window: Duration,
-    buckets: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    buckets: Arc<Mutex<Buckets>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RateLimiter, MAX_BUCKETS};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn expires_inactive_keys_and_bounds_bucket_storage() {
+        let limiter = RateLimiter::from_limits(1, 60);
+        let mut buckets = limiter.buckets.lock().await;
+        let now = buckets.last_sweep;
+
+        for i in 0..MAX_BUCKETS {
+            assert_eq!(
+                limiter.check_bucket(&mut buckets, &i.to_string(), now),
+                None
+            );
+        }
+        assert_eq!(limiter.check_bucket(&mut buckets, "overflow", now), Some(1));
+        assert_eq!(limiter.check_bucket(&mut buckets, "0", now), Some(60));
+        assert_eq!(buckets.by_key.len(), MAX_BUCKETS);
+
+        let later = now + Duration::from_secs(61);
+        assert_eq!(limiter.check_bucket(&mut buckets, "new", later), None);
+        assert_eq!(buckets.by_key.len(), 1);
+    }
+}
+
+const MAX_BUCKETS: usize = 16_384;
+
+#[derive(Debug)]
+struct Buckets {
+    by_key: HashMap<String, VecDeque<Instant>>,
+    last_sweep: Instant,
 }
 
 impl RateLimiter {
@@ -26,7 +61,10 @@ impl RateLimiter {
         Self {
             max_requests,
             window: Duration::from_secs(window_secs),
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            buckets: Arc::new(Mutex::new(Buckets {
+                by_key: HashMap::new(),
+                last_sweep: Instant::now(),
+            })),
         }
     }
 
@@ -73,10 +111,24 @@ impl RateLimiter {
     }
 
     async fn check_request(&self, key: &str) -> Option<u64> {
-        let now = Instant::now();
         let mut buckets = self.buckets.lock().await;
+        self.check_bucket(&mut buckets, key, Instant::now())
+    }
 
-        let bucket = buckets.entry(key.to_string()).or_insert_with(VecDeque::new);
+    fn check_bucket(&self, buckets: &mut Buckets, key: &str, now: Instant) -> Option<u64> {
+        if now.duration_since(buckets.last_sweep) >= Duration::from_secs(1) {
+            buckets.by_key.retain(|_, bucket| {
+                bucket
+                    .back()
+                    .is_some_and(|last| now.duration_since(*last) <= self.window)
+            });
+            buckets.last_sweep = now;
+        }
+
+        if buckets.by_key.len() >= MAX_BUCKETS && !buckets.by_key.contains_key(key) {
+            return Some(1);
+        }
+        let bucket = buckets.by_key.entry(key.to_owned()).or_default();
 
         while let Some(front) = bucket.front() {
             if now.duration_since(*front) > self.window {
@@ -110,47 +162,33 @@ fn resolve_user_id(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn cors_safe_error_response(origin: Option<HeaderValue>, error: AppError) -> Response {
-    let mut response = error.into_response();
-
-    if let Some(origin) = origin {
-        response
-            .headers_mut()
-            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-
-        response.headers_mut().append(
-            header::VARY,
-            HeaderValue::from_static(
-                "origin, access-control-request-method, access-control-request-headers",
-            ),
-        );
-    }
-
-    response
+fn rate_limit_path(request: &Request<Body>) -> String {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str)
+        .to_owned()
 }
 
 async fn enforce_bucket_limit(
-    origin: Option<HeaderValue>,
     rate_limiter: &RateLimiter,
     key: &str,
     path: &str,
-    principal: &str,
     scope: &str,
     message: &str,
 ) -> Option<Response> {
     if let Some(retry_after) = rate_limiter.check_request(key).await {
         tracing::warn!(
             path = %path,
-            principal = %principal,
             scope = %scope,
             retry_after,
             "rate limit exceeded"
         );
 
-        return Some(cors_safe_error_response(
-            origin,
-            AppError::RateLimited(format!("{} Retry in {} second(s).", message, retry_after)),
-        ));
+        return Some(
+            AppError::RateLimited(format!("{message} Retry in {retry_after} second(s)."))
+                .into_response(),
+        );
     }
 
     None
@@ -165,18 +203,15 @@ pub async fn auth_rate_limit(
         return Ok(next.run(request).await);
     }
 
-    let path = request.uri().path().to_string();
-    let request_origin = request.headers().get(header::ORIGIN).cloned();
+    let path = rate_limit_path(&request);
     let source_ip = crate::utils::extract_requester(request.headers());
 
     if source_ip != "unknown-client" {
         let key = format!("auth:ip:{}:{}", path, source_ip);
         if let Some(response) = enforce_bucket_limit(
-            request_origin.clone(),
             rate_limiter.as_ref(),
             &key,
             &path,
-            &source_ip,
             "ip",
             "Too many requests.",
         )
@@ -189,11 +224,9 @@ pub async fn auth_rate_limit(
     if let Some(user_id) = resolve_user_id(request.headers()) {
         let key = format!("auth:user:{}:{}", path, user_id);
         if let Some(response) = enforce_bucket_limit(
-            request_origin.clone(),
             rate_limiter.as_ref(),
             &key,
             &path,
-            &user_id,
             "user",
             "Too many requests.",
         )
@@ -206,11 +239,9 @@ pub async fn auth_rate_limit(
     if source_ip == "unknown-client" {
         let key = format!("auth:fallback:{}:{}", path, source_ip);
         if let Some(response) = enforce_bucket_limit(
-            request_origin,
             rate_limiter.as_ref(),
             &key,
             &path,
-            &source_ip,
             "fallback",
             "Too many requests.",
         )
@@ -236,18 +267,15 @@ pub async fn api_rate_limit(
         return Ok(next.run(request).await);
     }
 
-    let path = request.uri().path().to_string();
-    let request_origin = request.headers().get(header::ORIGIN).cloned();
+    let path = rate_limit_path(&request);
     let source_ip = crate::utils::extract_requester(request.headers());
 
     if source_ip != "unknown-client" {
         let key = format!("api:ip:{}:{}", source_ip, path);
         if let Some(response) = enforce_bucket_limit(
-            request_origin.clone(),
             rate_limiter.as_ref(),
             &key,
             &path,
-            &source_ip,
             "ip",
             "Too many API requests.",
         )
@@ -260,11 +288,9 @@ pub async fn api_rate_limit(
     if let Some(user_id) = resolve_user_id(request.headers()) {
         let key = format!("api:user:{}:{}", user_id, path);
         if let Some(response) = enforce_bucket_limit(
-            request_origin.clone(),
             rate_limiter.as_ref(),
             &key,
             &path,
-            &user_id,
             "user",
             "Too many API requests.",
         )
@@ -277,11 +303,9 @@ pub async fn api_rate_limit(
     if source_ip == "unknown-client" {
         let key = format!("api:fallback:{}:{}", source_ip, path);
         if let Some(response) = enforce_bucket_limit(
-            request_origin,
             rate_limiter.as_ref(),
             &key,
             &path,
-            &source_ip,
             "fallback",
             "Too many API requests.",
         )
@@ -303,18 +327,15 @@ pub async fn expensive_endpoint_rate_limit(
         return Ok(next.run(request).await);
     }
 
-    let path = request.uri().path().to_string();
-    let request_origin = request.headers().get(header::ORIGIN).cloned();
+    let path = rate_limit_path(&request);
     let source_ip = crate::utils::extract_requester(request.headers());
 
     if source_ip != "unknown-client" {
         let key = format!("expensive:ip:{}:{}", path, source_ip);
         if let Some(response) = enforce_bucket_limit(
-            request_origin.clone(),
             rate_limiter.as_ref(),
             &key,
             &path,
-            &source_ip,
             "ip",
             "Too many requests to this endpoint.",
         )
@@ -327,11 +348,9 @@ pub async fn expensive_endpoint_rate_limit(
     if let Some(user_id) = resolve_user_id(request.headers()) {
         let key = format!("expensive:user:{}:{}", path, user_id);
         if let Some(response) = enforce_bucket_limit(
-            request_origin.clone(),
             rate_limiter.as_ref(),
             &key,
             &path,
-            &user_id,
             "user",
             "Too many requests to this endpoint.",
         )
@@ -344,11 +363,9 @@ pub async fn expensive_endpoint_rate_limit(
     if source_ip == "unknown-client" {
         let key = format!("expensive:fallback:{}:{}", path, source_ip);
         if let Some(response) = enforce_bucket_limit(
-            request_origin,
             rate_limiter.as_ref(),
             &key,
             &path,
-            &source_ip,
             "fallback",
             "Too many requests to this endpoint.",
         )

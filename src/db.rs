@@ -701,20 +701,6 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to validate guard code format: {}", e)))?;
 
-    // Existing MDR-created guards used the old shared bootstrap password. Force
-    // those imported accounts through the administrator handoff workflow too.
-    sqlx::query(
-        "UPDATE users SET must_change_password = TRUE WHERE LOWER(role) = 'guard' AND must_change_password = FALSE AND mdr_batch_id IS NOT NULL",
-    )
-    .execute(pool)
-    .await
-    .map_err(|e| {
-        AppError::DatabaseError(format!(
-            "Failed to mark imported guard accounts for activation: {}",
-            e
-        ))
-    })?;
-
     // Clear legacy generated addresses after the MDR ownership column exists.
     sqlx::query(
         "UPDATE users SET email = '' WHERE LOWER(role) = 'guard' AND mdr_batch_id IS NOT NULL AND email LIKE '%@sentinel.local'",
@@ -1248,7 +1234,9 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     )
     .execute(pool)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to create custody review approvals: {e}")))?;
+    .map_err(|e| {
+        AppError::DatabaseError(format!("Failed to create custody review approvals: {e}"))
+    })?;
 
     // Create firearm_allocations table
     sqlx::query(
@@ -2019,14 +2007,12 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
         AppError::DatabaseError(format!("Failed to create training_records table: {}", e))
     })?;
 
-    sqlx::query(
-        r#"DROP VIEW IF EXISTS firearm_eligible_guards;"#,
-    )
-    .execute(pool)
-    .await
-    .map_err(|e| {
-        AppError::DatabaseError(format!("Failed to create firearm eligibility view: {}", e))
-    })?;
+    sqlx::query(r#"DROP VIEW IF EXISTS firearm_eligible_guards;"#)
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            AppError::DatabaseError(format!("Failed to create firearm eligibility view: {}", e))
+        })?;
 
     // Create firearm_maintenance table
     sqlx::query(
@@ -2460,14 +2446,22 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     )
     .execute(pool)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to initialize tracking revocation audit queue: {e}")))?;
+    .map_err(|e| {
+        AppError::DatabaseError(format!(
+            "Failed to initialize tracking revocation audit queue: {e}"
+        ))
+    })?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_tracking_revocation_audit_pending
          ON tracking_revocation_audit_outbox (occurred_at, id)",
     )
     .execute(pool)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to index tracking revocation audit queue: {e}")))?;
+    .map_err(|e| {
+        AppError::DatabaseError(format!(
+            "Failed to index tracking revocation audit queue: {e}"
+        ))
+    })?;
 
     // Provenance ledger for the explicitly authorized capstone dataset. It tracks
     // generated IDs without adding presentation metadata to operational tables.
@@ -2632,7 +2626,52 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_support_ticket_schema, PgPool};
+    use super::{ensure_support_ticket_schema, run_migrations, PgPool};
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn restart_preserves_imported_account_activation_state(pool: PgPool) {
+        run_migrations(&pool)
+            .await
+            .expect("prepare isolated schema");
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password, role, full_name, phone_number)
+             VALUES ('importer', 'importer', 'importer@example.test', 'fixture', 'superadmin',
+                     'Fixture Importer', '')",
+        )
+        .execute(&pool)
+        .await
+        .expect("fixture importer");
+        sqlx::query(
+            "INSERT INTO mdr_import_batches (id, filename, status, report_month, uploaded_by)
+             VALUES ('restart-batch', 'Fictional roster', 'committed', '2026-01', 'importer')",
+        )
+        .execute(&pool)
+        .await
+        .expect("fixture batch");
+        sqlx::query(
+            "INSERT INTO users
+                 (id, username, email, password, role, full_name, phone_number,
+                  mdr_batch_id, must_change_password)
+             VALUES ('activated', 'activated', '', 'fixture', 'guard', 'Fixture Active', '',
+                     'restart-batch', FALSE),
+                    ('pending', 'pending', '', 'fixture', 'guard', 'Fixture Pending', '',
+                     'restart-batch', TRUE)",
+        )
+        .execute(&pool)
+        .await
+        .expect("fixture accounts");
+        run_migrations(&pool).await.expect("repeat startup schema");
+        let states: Vec<(String, bool)> =
+            sqlx::query_as("SELECT id, must_change_password FROM users WHERE mdr_batch_id = 'restart-batch' ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .expect("load activation state");
+        assert_eq!(
+            states,
+            [("activated".into(), false), ("pending".into(), true)]
+        );
+    }
 
     #[ignore = "requires isolated PostgreSQL"]
     #[sqlx::test(migrations = false)]

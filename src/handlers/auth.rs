@@ -177,66 +177,42 @@ async fn get_lockout_seconds_remaining(db: &PgPool, key: &str) -> AppResult<Opti
 }
 
 async fn register_login_failure(db: &PgPool, key: &str) -> AppResult<bool> {
-    let now = Utc::now();
-    let threshold = login_attempt_threshold() as i32;
-    let failure_window = Duration::minutes(login_failure_window_minutes());
-    let lockout_until = now + Duration::minutes(lockout_window_minutes());
-
-    let existing = sqlx::query(
-        "SELECT failed_attempts, first_failed_at, locked_until FROM auth_login_attempts WHERE scope_key = $1"
-    )
-    .bind(key)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to load login failure state: {}", e)))?;
-
-    let (next_failed_attempts, next_first_failed_at, next_locked_until) =
-        if let Some(row) = existing {
-            let mut failed_attempts: i32 = row.try_get("failed_attempts").unwrap_or(0);
-            let mut first_failed_at: DateTime<Utc> = row.try_get("first_failed_at").unwrap_or(now);
-            let mut locked_until: Option<DateTime<Utc>> = row.try_get("locked_until").ok();
-
-            if locked_until.map(|until| until <= now).unwrap_or(false) {
-                failed_attempts = 0;
-                first_failed_at = now;
-                locked_until = None;
-            }
-
-            if now.signed_duration_since(first_failed_at) >= failure_window {
-                failed_attempts = 0;
-                first_failed_at = now;
-                locked_until = None;
-            }
-
-            failed_attempts += 1;
-            if failed_attempts >= threshold {
-                locked_until = Some(lockout_until);
-            }
-
-            (failed_attempts, first_failed_at, locked_until)
-        } else {
-            (1, now, None)
-        };
-
-    sqlx::query(
-        r#"INSERT INTO auth_login_attempts (scope_key, failed_attempts, first_failed_at, last_failed_at, locked_until)
-           VALUES ($1, $2, $3, $4, $5)
+    // The conflict update calculates from the row locked by PostgreSQL.
+    sqlx::query_scalar::<_, bool>(
+        r#"INSERT INTO auth_login_attempts AS attempts
+               (scope_key, failed_attempts, first_failed_at, last_failed_at)
+           VALUES ($1, 1, statement_timestamp(), statement_timestamp())
            ON CONFLICT (scope_key) DO UPDATE
-           SET failed_attempts = EXCLUDED.failed_attempts,
-               first_failed_at = EXCLUDED.first_failed_at,
-               last_failed_at = EXCLUDED.last_failed_at,
-               locked_until = EXCLUDED.locked_until"#,
+           SET (failed_attempts, first_failed_at, last_failed_at, locked_until) = (
+               SELECT next_attempt.count,
+                      CASE WHEN failure_window.expired THEN observed.at ELSE attempts.first_failed_at END,
+                      observed.at,
+                      CASE
+                          WHEN next_attempt.count >= $2::BIGINT THEN observed.at + ($4::BIGINT * INTERVAL '1 minute')
+                          WHEN failure_window.expired THEN NULL
+                          ELSE attempts.locked_until
+                      END
+               FROM (SELECT GREATEST(EXCLUDED.last_failed_at, attempts.last_failed_at) AS at) observed
+               CROSS JOIN LATERAL (
+                   SELECT COALESCE(attempts.locked_until <= observed.at, FALSE)
+                       OR attempts.first_failed_at <= observed.at - ($3::BIGINT * INTERVAL '1 minute')
+                       AS expired
+               ) AS failure_window
+               CROSS JOIN LATERAL (
+                   SELECT CASE WHEN failure_window.expired THEN 1
+                               ELSE LEAST(attempts.failed_attempts::BIGINT + 1, 2147483647)::INTEGER
+                          END AS count
+               ) AS next_attempt
+           )
+           RETURNING COALESCE(locked_until > last_failed_at, FALSE)"#,
     )
     .bind(key)
-    .bind(next_failed_attempts)
-    .bind(next_first_failed_at)
-    .bind(now)
-    .bind(next_locked_until)
-    .execute(db)
+    .bind(i64::from(login_attempt_threshold()))
+    .bind(login_failure_window_minutes())
+    .bind(lockout_window_minutes())
+    .fetch_one(db)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to persist login failure state: {}", e)))?;
-
-    Ok(next_locked_until.map(|until| until > now).unwrap_or(false))
+    .map_err(|e| AppError::DatabaseError(format!("Failed to persist login failure state: {e}")))
 }
 
 async fn clear_login_failures(db: &PgPool, keys: &[String]) -> AppResult<()> {
@@ -442,58 +418,47 @@ pub async fn verify_email(
         ));
     }
 
-    // Find verification record
-    let verification = sqlx::query(
-        r#"SELECT v.id, v.user_id, v.expires_at
-           FROM verifications v
-           INNER JOIN users u ON u.id = v.user_id
-           WHERE v.code = $1 AND LOWER(u.email) = LOWER($2)"#,
+    let mut tx = db.begin().await.map_err(auth_code_write_error)?;
+    let user_id = sqlx::query_scalar::<_, String>(
+        "SELECT u.id FROM users u
+         WHERE LOWER(u.email) = LOWER($1) AND EXISTS (
+             SELECT 1 FROM verifications v WHERE v.user_id = u.id AND v.code = $2
+         )
+         FOR NO KEY UPDATE OF u",
     )
-    .bind(&payload.code)
     .bind(&payload.email)
-    .fetch_optional(db.as_ref())
+    .bind(&payload.code)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
-    .ok_or_else(|| AppError::BadRequest("Invalid confirmation code".to_string()))?;
+    .map_err(auth_code_write_error)?
+    .ok_or_else(|| AppError::BadRequest("Invalid confirmation code".into()))?;
 
-    // Check if code expired
-    let expires_at: chrono::DateTime<chrono::Utc> =
-        verification.try_get("expires_at").map_err(|e| {
-            AppError::DatabaseError(format!("Failed to parse verification expiry: {}", e))
-        })?;
-    if chrono::Utc::now() > expires_at {
-        let ver_id: String = verification.try_get("id").map_err(|e| {
-            AppError::DatabaseError(format!("Failed to parse verification id: {}", e))
-        })?;
-        sqlx::query("DELETE FROM verifications WHERE id = $1")
-            .bind(&ver_id)
-            .execute(db.as_ref())
-            .await
-            .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
-        return Err(AppError::BadRequest(
-            "Confirmation code expired".to_string(),
-        ));
+    // A replacement may have committed while this request waited on the user row.
+    let expired = sqlx::query_scalar::<_, bool>(
+        "DELETE FROM verifications WHERE id = (
+             SELECT id FROM verifications WHERE user_id = $1 AND code = $2
+             ORDER BY expires_at DESC, id LIMIT 1
+         )
+         RETURNING expires_at < statement_timestamp()",
+    )
+    .bind(&user_id)
+    .bind(&payload.code)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(auth_code_write_error)?
+    .ok_or_else(|| AppError::BadRequest("Invalid confirmation code".into()))?;
+
+    if expired {
+        tx.commit().await.map_err(auth_code_write_error)?;
+        return Err(AppError::BadRequest("Confirmation code expired".into()));
     }
 
-    // Mark user as verified
-    let user_id: String = verification
-        .try_get("user_id")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse user_id: {}", e)))?;
     sqlx::query("UPDATE users SET verified = TRUE WHERE id = $1")
         .bind(&user_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
-        .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
-
-    // Delete verification record
-    let ver_id: String = verification
-        .try_get("id")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse verification id: {}", e)))?;
-    sqlx::query("DELETE FROM verifications WHERE id = $1")
-        .bind(&ver_id)
-        .execute(db.as_ref())
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
+        .map_err(auth_code_write_error)?;
+    tx.commit().await.map_err(auth_code_write_error)?;
 
     Ok(Json(json!({
         "message": "Email verified successfully! You can now login."
@@ -508,14 +473,15 @@ pub async fn resend_verification_code(
         return Err(AppError::BadRequest("Email is required".to_string()));
     }
 
-    // Find user
-    let user = sqlx::query("SELECT id FROM users WHERE email = $1")
-        .bind(&payload.email)
-        .fetch_optional(db.as_ref())
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
+    let mut tx = db.begin().await.map_err(auth_code_write_error)?;
+    let user_id =
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = $1 FOR NO KEY UPDATE")
+            .bind(&payload.email)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(auth_code_write_error)?;
 
-    let Some(user) = user else {
+    let Some(user_id) = user_id else {
         // Prevent account enumeration by returning a generic success response.
         return Ok(Json(json!({
             "message": "If the account exists, a verification code has been sent"
@@ -527,12 +493,9 @@ pub async fn resend_verification_code(
     let expires_at = chrono::Utc::now() + Duration::minutes(10);
 
     // Delete old verification
-    let user_id: String = user
-        .try_get("id")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse user id: {}", e)))?;
     sqlx::query("DELETE FROM verifications WHERE user_id = $1")
         .bind(&user_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
@@ -545,16 +508,33 @@ pub async fn resend_verification_code(
     .bind(&user_id)
     .bind(&confirmation_code)
     .bind(expires_at)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
-    let resend_api_key = std::env::var("RESEND_API_KEY").unwrap_or_default();
-    utils::send_confirmation_email(&resend_api_key, &payload.email, &confirmation_code).await?;
+    tx.commit().await.map_err(auth_code_write_error)?;
+    if let Ok(api_key) = std::env::var("RESEND_API_KEY") {
+        if !api_key.trim().is_empty()
+            && utils::send_confirmation_email(&api_key, &payload.email, &confirmation_code)
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                flow = "verification",
+                "Authentication email delivery failed"
+            );
+        }
+    }
 
     Ok(Json(json!({
         "message": "If the account exists, a verification code has been sent"
     })))
+}
+
+fn auth_code_write_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!(
+        "Failed to update authentication code state: {error}"
+    ))
 }
 
 pub async fn login(
@@ -1047,23 +1027,20 @@ pub async fn forgot_password(
 
     utils::validate_email(email)?;
 
-    // Find user by email
-    let user = sqlx::query("SELECT id FROM users WHERE email = $1")
-        .bind(email)
-        .fetch_optional(db.as_ref())
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
+    let mut tx = db.begin().await.map_err(auth_code_write_error)?;
+    let user_id =
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = $1 FOR NO KEY UPDATE")
+            .bind(email)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(auth_code_write_error)?;
 
-    let Some(user) = user else {
+    let Some(user_id) = user_id else {
         // Prevent account enumeration by returning a generic success response.
         return Ok(Json(json!({
             "message": "If the account exists, a password reset code has been sent"
         })));
     };
-
-    let user_id: String = user
-        .try_get("id")
-        .map_err(|e| AppError::DatabaseError(format!("Failed to parse user id: {}", e)))?;
 
     // Generate reset code and store only a hash in persistence.
     let reset_code = generate_password_reset_code();
@@ -1073,7 +1050,7 @@ pub async fn forgot_password(
     // Delete any existing unused reset codes for this user
     sqlx::query("DELETE FROM password_reset_tokens WHERE user_id = $1 AND is_used = FALSE")
         .bind(&user_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to delete old tokens: {}", e)))?;
 
@@ -1084,9 +1061,11 @@ pub async fn forgot_password(
     .bind(&user_id)
     .bind(&reset_code_hash)
     .bind(expires_at)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create reset token: {}", e)))?;
+
+    tx.commit().await.map_err(auth_code_write_error)?;
 
     // Send email with reset code
     let resend_api_key = std::env::var("RESEND_API_KEY").unwrap_or_default();
@@ -1119,18 +1098,20 @@ pub async fn forgot_password(
             reset_code
         );
 
-        let client = reqwest::Client::new();
-        let _ = client
-            .post("https://api.resend.com/emails")
-            .header("Authorization", format!("Bearer {}", resend_api_key))
-            .json(&serde_json::json!({
-                "from": "Sentinel DASIA <noreply@dasiasentinel.xyz>",
-                "to": [email],
-                "subject": "Davao Security - Password Reset Code",
-                "html": html_body
-            }))
-            .send()
-            .await;
+        if utils::send_auth_email(
+            &resend_api_key,
+            email,
+            "Davao Security - Password Reset Code",
+            html_body,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                flow = "password_reset",
+                "Authentication email delivery failed"
+            );
+        }
     }
 
     Ok(Json(json!({
@@ -1294,6 +1275,18 @@ pub async fn reset_password(
         AppError::DatabaseError(format!("Failed to start reset transaction: {}", e))
     })?;
 
+    let current_user = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM users WHERE id = $1 AND email = $2 FOR NO KEY UPDATE",
+    )
+    .bind(&user_id)
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(auth_code_write_error)?;
+    if current_user.is_none() {
+        return Err(AppError::BadRequest("Invalid or expired reset code".into()));
+    }
+
     let redeemed_token_marker = sqlx::query_scalar::<_, i32>(
         r#"UPDATE password_reset_tokens
            SET is_used = TRUE
@@ -1360,9 +1353,64 @@ pub async fn reset_password(
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize_login_role;
+    use super::{canonicalize_login_role, login_attempt_threshold, register_login_failure};
 
     use crate::error::AppError;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn login_failure_counter_accumulates_and_resets(pool: PgPool) -> sqlx::Result<()> {
+        sqlx::query(
+            "CREATE TABLE auth_login_attempts (
+                scope_key TEXT PRIMARY KEY,
+                failed_attempts INTEGER NOT NULL,
+                first_failed_at TIMESTAMPTZ NOT NULL,
+                last_failed_at TIMESTAMPTZ NOT NULL,
+                locked_until TIMESTAMPTZ
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        let key = "fixture:login";
+        let threshold = login_attempt_threshold();
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..threshold {
+            let pool = pool.clone();
+            attempts.spawn(async move { register_login_failure(&pool, key).await });
+        }
+        let mut started_lockout = 0;
+        while let Some(result) = attempts.join_next().await {
+            if result.expect("attempt task").expect("persist the failure") {
+                started_lockout += 1;
+            }
+        }
+        let (count, active): (i32, bool) = sqlx::query_as(
+            "SELECT failed_attempts, locked_until > NOW()
+             FROM auth_login_attempts WHERE scope_key = $1",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(i64::from(count), i64::from(threshold));
+        assert!(active);
+        assert_eq!(started_lockout, 1);
+
+        sqlx::query("UPDATE auth_login_attempts SET locked_until = NOW() - INTERVAL '1 second'")
+            .execute(&pool)
+            .await?;
+        assert!(!register_login_failure(&pool, key)
+            .await
+            .expect("record after expiry"));
+        let reset: (i32, bool) = sqlx::query_as(
+            "SELECT failed_attempts, locked_until IS NULL FROM auth_login_attempts WHERE scope_key = $1",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(reset, (1, true));
+        Ok(())
+    }
 
     #[test]
     fn canonicalize_login_role_maps_legacy_user_to_guard() {

@@ -247,6 +247,13 @@ pub async fn issue_car(
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
     let id = utils::generate_id();
+    let mut tx = db.begin().await.map_err(fleet_write_error)?;
+    sqlx::query_scalar::<_, String>("SELECT id FROM armored_cars WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&payload.car_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fleet_write_error)?
+        .ok_or_else(|| AppError::NotFound("Vehicle not found".into()))?;
 
     sqlx::query(
         "INSERT INTO car_allocations (id, car_id, client_id, expected_return_date, notes, status) VALUES ($1, $2, $3, $4, $5, $6)"
@@ -257,7 +264,7 @@ pub async fn issue_car(
     .bind(&payload.expected_return_date)
     .bind(&payload.notes)
     .bind("active")
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to issue car: {}", e)))?;
 
@@ -267,10 +274,11 @@ pub async fn issue_car(
     )
     .bind("allocated")
     .bind(&payload.car_id)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to update car status: {}", e)))?;
 
+    tx.commit().await.map_err(fleet_write_error)?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -278,6 +286,10 @@ pub async fn issue_car(
             "allocationId": id
         })),
     ))
+}
+
+fn fleet_write_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Failed to save fleet update: {error}"))
 }
 
 pub async fn return_car(
@@ -462,31 +474,37 @@ pub async fn complete_maintenance(
 ) -> AppResult<Json<serde_json::Value>> {
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
-    let maintenance = sqlx::query_as::<_, CarMaintenance>(
-        "SELECT id, car_id, maintenance_type, description, cost::FLOAT8 as cost, scheduled_date, completion_date, status, notes, created_at, updated_at FROM car_maintenance WHERE id = $1"
+    let mut tx = db.begin().await.map_err(fleet_write_error)?;
+    let car_id = sqlx::query_scalar::<_, String>(
+        "SELECT c.id FROM armored_cars c JOIN car_maintenance m ON m.car_id = c.id
+         WHERE m.id = $1 FOR NO KEY UPDATE OF c",
     )
     .bind(&maintenance_id)
-    .fetch_optional(db.as_ref())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
     .ok_or_else(|| AppError::NotFound("Maintenance record not found".to_string()))?;
 
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE car_maintenance SET completion_date = CURRENT_TIMESTAMP, status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2"
     )
     .bind("completed")
     .bind(&maintenance_id)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to complete maintenance: {}", e)))?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound("Maintenance record not found".into()));
+    }
 
     // Update car last maintenance date
     sqlx::query("UPDATE armored_cars SET last_maintenance_date = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1")
-        .bind(&maintenance.car_id)
-        .execute(db.as_ref())
+        .bind(&car_id)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to update car maintenance date: {}", e)))?;
 
+    tx.commit().await.map_err(fleet_write_error)?;
     Ok(Json(
         json!({ "message": "Maintenance completed successfully" }),
     ))

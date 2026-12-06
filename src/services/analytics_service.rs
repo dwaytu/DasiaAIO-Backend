@@ -113,7 +113,12 @@ pub async fn fetch_resource_snapshot(pool: &PgPool) -> AppResult<ResourceSnapsho
             (
                 SELECT COUNT(*)
                 FROM eligible_guards eg
-                LEFT JOIN guard_availability ga ON ga.guard_id = eg.id
+                LEFT JOIN LATERAL (
+                    SELECT available, available_from, available_to FROM guard_availability
+                    WHERE guard_id = eg.id
+                    ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+                    LIMIT 1
+                ) ga ON TRUE
                 LEFT JOIN current_assignments ca ON ca.guard_id = eg.id
                 WHERE COALESCE(ga.available, true) = true
                   AND (ga.available_from IS NULL OR ga.available_from <= CURRENT_TIMESTAMP)

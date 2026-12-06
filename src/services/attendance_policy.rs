@@ -3,9 +3,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::{
     error::{AppError, AppResult},
-    handlers::tracking::{
-        haversine_km, parse_polygon_points, point_in_polygon, required_accuracy_meters,
-    },
+    location::{haversine_km, parse_polygon_points, point_in_polygon, required_accuracy_meters},
 };
 
 const LOCATION_MAX_AGE_SECONDS: i64 = 90;
@@ -31,9 +29,13 @@ pub(crate) async fn migrate(pool: &PgPool) -> AppResult<()> {
     .await
     .map_err(database_error)?;
     sqlx::raw_sql(include_str!("attendance_review.sql"))
-        .execute(&mut *tx).await.map_err(database_error)?;
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
     sqlx::raw_sql(include_str!("attendance_reporting.sql"))
-        .execute(&mut *tx).await.map_err(database_error)?;
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
     tx.commit().await.map_err(database_error)
 }
 

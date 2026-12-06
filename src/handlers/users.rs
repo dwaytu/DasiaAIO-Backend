@@ -16,6 +16,8 @@ use crate::{
 };
 
 const MAX_PROFILE_PHOTO_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const PROFILE_PHOTO_BODY_LIMIT: usize = 7 * 1024 * 1024;
+const MAX_PROFILE_PHOTO_DIMENSION: u32 = 4096;
 
 fn optional_string_field(
     payload: &serde_json::Value,
@@ -74,49 +76,45 @@ fn ensure_actor_can_manage_target(
 }
 
 fn validate_profile_photo_data_url(value: &str) -> AppResult<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{ImageFormat, ImageReader, Limits};
+
     let (metadata, encoded) = value.split_once(',').ok_or_else(|| {
         AppError::BadRequest("Profile photo must be a base64 image data URL".to_string())
     })?;
 
-    if !matches!(
-        metadata.to_ascii_lowercase().as_str(),
-        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64"
-    ) {
-        return Err(AppError::BadRequest(
-            "Profile photo must be a PNG, JPEG, or WebP image".to_string(),
-        ));
-    }
-
-    if encoded.is_empty()
-        || !encoded
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
-    {
-        return Err(AppError::BadRequest(
-            "Profile photo contains invalid base64 data".to_string(),
-        ));
-    }
-
-    let padding = encoded
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'=')
-        .count();
-    let content_length = encoded.len().saturating_sub(padding);
-    if encoded.len() % 4 != 0 || padding > 2 || encoded[..content_length].contains('=') {
-        return Err(AppError::BadRequest(
-            "Profile photo contains invalid base64 padding".to_string(),
-        ));
-    }
-    let decoded_size = (encoded.len() / 4)
-        .saturating_mul(3)
-        .saturating_sub(padding);
-    if decoded_size > MAX_PROFILE_PHOTO_BYTES {
+    let format = match metadata.to_ascii_lowercase().as_str() {
+        "data:image/png;base64" => ImageFormat::Png,
+        "data:image/jpeg;base64" => ImageFormat::Jpeg,
+        "data:image/webp;base64" => ImageFormat::WebP,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Profile photo must be a PNG, JPEG, or WebP image".into(),
+            ))
+        }
+    };
+    if encoded.len() > MAX_PROFILE_PHOTO_BYTES.div_ceil(3) * 4 {
         return Err(AppError::BadRequest(
             "Profile photo must be 5 MB or smaller".to_string(),
         ));
     }
-
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| AppError::BadRequest("Profile photo contains invalid base64 data".into()))?;
+    if bytes.len() > MAX_PROFILE_PHOTO_BYTES {
+        return Err(AppError::BadRequest(
+            "Profile photo must be 5 MB or smaller".into(),
+        ));
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_PROFILE_PHOTO_DIMENSION);
+    limits.max_image_height = Some(MAX_PROFILE_PHOTO_DIMENSION);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader.decode().map_err(|_| {
+        AppError::BadRequest("Profile photo is invalid or exceeds the image limits".into())
+    })?;
     Ok(())
 }
 
@@ -959,9 +957,23 @@ pub async fn update_profile_photo(
     let profile_photo = payload
         .get("profilePhoto")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::BadRequest("Missing profilePhoto field".to_string()))?;
-
-    validate_profile_photo_data_url(profile_photo)?;
+        .ok_or_else(|| AppError::BadRequest("Missing profilePhoto field".to_string()))?
+        .to_owned();
+    static PHOTO_DECODERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = PHOTO_DECODERS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::InternalServerError("Profile photo decoder unavailable".into()))?;
+    let profile_photo = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        validate_profile_photo_data_url(&profile_photo)?;
+        Ok::<_, AppError>(profile_photo)
+    })
+    .await
+    .map_err(|_| AppError::InternalServerError("Profile photo decoder failed".into()))??;
 
     tracing::info!("Updating profile photo for user: {}", id);
 
@@ -1031,7 +1043,7 @@ mod tests {
 
     #[test]
     fn profile_photo_validation_restricts_type_and_size() {
-        assert!(validate_profile_photo_data_url("data:image/png;base64,aGVsbG8=").is_ok());
+        assert!(validate_profile_photo_data_url("data:image/png;base64,aGVsbG8=").is_err());
         assert!(validate_profile_photo_data_url("data:image/svg+xml;base64,PHN2Zz4=").is_err());
 
         let oversized = format!(

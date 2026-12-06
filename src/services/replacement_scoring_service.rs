@@ -83,7 +83,13 @@ async fn persist_suggestions(
     let Some(target_shift_id) = shift_id else {
         return Ok(());
     };
+    if suggestions.is_empty() {
+        return Ok(());
+    }
 
+    let mut tx = pool.begin().await.map_err(|error| {
+        AppError::DatabaseError(format!("Failed to start replacement persistence: {error}"))
+    })?;
     for (idx, suggestion) in suggestions.iter().enumerate() {
         sqlx::query(
             r#"
@@ -148,14 +154,16 @@ async fn persist_suggestions(
             "postLatitude": post.latitude,
             "postLongitude": post.longitude,
         }))
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             AppError::DatabaseError(format!("Failed to persist replacement suggestion: {}", e))
         })?;
     }
 
-    Ok(())
+    tx.commit().await.map_err(|error| {
+        AppError::DatabaseError(format!("Failed to commit replacement suggestions: {error}"))
+    })
 }
 
 async fn load_post(pool: &PgPool, post_id: &str) -> AppResult<PostRow> {
@@ -224,7 +232,12 @@ pub async fn suggest_replacement(
             ) AS distance_km
         FROM users u
         LEFT JOIN guard_merit_scores gms ON gms.guard_id = u.id
-        LEFT JOIN guard_availability ga ON ga.guard_id = u.id
+        LEFT JOIN LATERAL (
+            SELECT available, available_from, available_to FROM guard_availability
+            WHERE guard_id = u.id
+            ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+            LIMIT 1
+        ) ga ON TRUE
         LEFT JOIN latest_guard_position lgp ON lgp.guard_id = u.id
         LEFT JOIN guard_conflicts gc ON gc.guard_id = u.id
         WHERE u.role IN ('guard')
@@ -456,6 +469,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved_coverage, "unarmed");
+
+        let mut missing_guard = suggestions[0].clone();
+        missing_guard.guard_id = "no-longer-present".into();
+        let post = load_post(&pool, "post").await.unwrap();
+        assert!(persist_suggestions(
+            &pool,
+            &post,
+            Some("shift"),
+            &[suggestions[0].clone(), missing_guard],
+        )
+        .await
+        .is_err());
+        let saved_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM smart_guard_replacements WHERE shift_id = 'shift'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(saved_count, 1);
     }
 
     #[sqlx::test(migrations = false)]

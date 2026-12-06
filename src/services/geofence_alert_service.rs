@@ -7,11 +7,15 @@ fn alert_interval_secs() -> u64 {
     std::env::var("GEOFENCE_ALERT_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
+        .filter(|value| *value > 0)
         .unwrap_or(300)
 }
 
-/// Entry point: runs forever, checking geofence violations on every tick.
-pub async fn run_geofence_alert_loop(pool: Arc<PgPool>) {
+/// Checks geofence violations on every tick until shutdown.
+pub async fn run_geofence_alert_loop(
+    pool: Arc<PgPool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let interval_duration = std::time::Duration::from_secs(alert_interval_secs());
     let mut interval = tokio::time::interval(interval_duration);
 
@@ -20,8 +24,7 @@ pub async fn run_geofence_alert_loop(pool: Arc<PgPool>) {
         "Geofence alert loop started"
     );
 
-    loop {
-        interval.tick().await;
+    while crate::shutdown::wait_for_tick(&mut shutdown, interval.tick()).await {
         if let Err(e) = check_geofence_violations(&pool).await {
             error!("Geofence violation check failed: {e}");
         }

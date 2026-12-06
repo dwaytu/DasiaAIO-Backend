@@ -275,7 +275,10 @@ fn build_guard_performance_summary(
         total_late_check_ins,
         total_completed_shifts,
         total_partial_shifts: guards.iter().map(|guard| guard.partial_shifts).sum(),
-        total_authorized_early_releases: guards.iter().map(|guard| guard.authorized_early_releases).sum(),
+        total_authorized_early_releases: guards
+            .iter()
+            .map(|guard| guard.authorized_early_releases)
+            .sum(),
         total_unresolved_shifts: guards.iter().map(|guard| guard.unresolved_shifts).sum(),
         total_no_shows,
         total_incident_reports,
@@ -378,7 +381,7 @@ pub async fn get_analytics(
         "SELECT AVG(guard_count)::DOUBLE PRECISION FROM (
             SELECT t.id, COUNT(DISTINCT s.guard_id) as guard_count
             FROM trips t
-            LEFT JOIN shifts s ON DATE(t.start_time) = DATE(s.start_time)
+            LEFT JOIN shifts s ON s.trip_id = t.id
             WHERE t.start_time IS NOT NULL
             GROUP BY t.id
         ) mission_guards",
@@ -473,13 +476,28 @@ pub async fn get_analytics(
         },
         attendance_analytics: AttendanceAnalytics {
             period_days,
-            total_scheduled_shifts: attendance_trend.iter().map(|day| day.scheduled_shifts).sum(),
+            total_scheduled_shifts: attendance_trend
+                .iter()
+                .map(|day| day.scheduled_shifts)
+                .sum(),
             attended_shifts,
-            completed_shifts: attendance_trend.iter().map(|day| day.completed_shifts).sum(),
+            completed_shifts: attendance_trend
+                .iter()
+                .map(|day| day.completed_shifts)
+                .sum(),
             partial_shifts: attendance_trend.iter().map(|day| day.partial_shifts).sum(),
-            authorized_early_releases: attendance_trend.iter().map(|day| day.authorized_early_releases).sum(),
-            unresolved_shifts: attendance_trend.iter().map(|day| day.unresolved_shifts).sum(),
-            on_time_check_ins: attendance_trend.iter().map(|day| day.on_time_check_ins).sum(),
+            authorized_early_releases: attendance_trend
+                .iter()
+                .map(|day| day.authorized_early_releases)
+                .sum(),
+            unresolved_shifts: attendance_trend
+                .iter()
+                .map(|day| day.unresolved_shifts)
+                .sum(),
+            on_time_check_ins: attendance_trend
+                .iter()
+                .map(|day| day.on_time_check_ins)
+                .sum(),
             late_check_ins: attendance_trend.iter().map(|day| day.late_check_ins).sum(),
             no_shows,
             attendance_rate: round_metric(attendance_rate),
@@ -770,54 +788,13 @@ pub async fn update_mission_status(
 ) -> AppResult<Json<serde_json::Value>> {
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
-    // Update trip status
-    sqlx::query("UPDATE trips SET status = $1 WHERE id = $2")
-        .bind(&payload.status)
-        .bind(&payload.mission_id)
-        .execute(db.as_ref())
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Failed to update mission: {}", e)))?;
-
-    // If completed, update vehicle status back to operational
-    if payload.status == "completed" {
-        sqlx::query(
-            "UPDATE armored_cars SET status = 'operational' 
-             WHERE id IN (SELECT car_id FROM trips WHERE id = $1)",
-        )
-        .bind(&payload.mission_id)
-        .execute(db.as_ref())
-        .await
-        .ok();
-
-        // Return allocated firearms
-        sqlx::query(
-            "UPDATE firearms SET status = 'available'
-             WHERE id IN (
-                 SELECT fa.firearm_id FROM firearm_allocations fa
-                 JOIN shifts s ON fa.guard_id = s.guard_id
-                 JOIN trips t ON DATE(s.start_time) = DATE(t.start_time)
-                 WHERE t.id = $1 AND fa.status = 'active'
-             )",
-        )
-        .bind(&payload.mission_id)
-        .execute(db.as_ref())
-        .await
-        .ok();
-
-        // Update firearm allocations
-        sqlx::query(
-            "UPDATE firearm_allocations SET status = 'returned'
-             WHERE guard_id IN (
-                 SELECT s.guard_id FROM shifts s
-                 JOIN trips t ON DATE(s.start_time) = DATE(t.start_time)
-                 WHERE t.id = $1
-             ) AND status = 'active'",
-        )
-        .bind(&payload.mission_id)
-        .execute(db.as_ref())
-        .await
-        .ok();
-    }
+    super::trip_management::record_trip_status(
+        db.as_ref(),
+        &payload.mission_id,
+        payload.status.trim(),
+        None,
+    )
+    .await?;
 
     Ok(Json(json!({
         "success": true,

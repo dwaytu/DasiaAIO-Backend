@@ -1,0 +1,9 @@
+# Advisory import check. rustqual 1.8.3 inspects top-level imports for this
+# rule. In-function paths and macro expansion still require code review.
+[architecture]
+enabled = true
+
+[[architecture.forbidden]]
+from = "src/services/**"
+to = "src/handlers/**"
+reason = "Services should use shared business code without importing Axum handlers."

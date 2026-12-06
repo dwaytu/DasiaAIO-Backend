@@ -158,18 +158,21 @@ pub async fn assign_driver_to_trip(
         ));
     }
 
-    // Verify driver exists and is verified
-    let driver_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND verified = true)",
+    let mut tx = db.begin().await.map_err(trip_status_error)?;
+    let driver = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM users WHERE id = $1 AND verified = TRUE
+           AND COALESCE(approval_status, 'approved') = 'approved'
+           AND LOWER(BTRIM(COALESCE(status, 'active'))) = 'active'
+         FOR SHARE",
     )
     .bind(&payload.driver_id)
-    .fetch_one(db.as_ref())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to verify driver: {}", e)))?;
 
-    if !driver_exists {
+    if driver.is_none() {
         return Err(AppError::BadRequest(
-            "Driver not found or not verified".to_string(),
+            "Driver must have an active, approved, verified account".to_string(),
         ));
     }
 
@@ -177,7 +180,7 @@ pub async fn assign_driver_to_trip(
     let result = sqlx::query("UPDATE trips SET driver_id = $1 WHERE id = $2")
         .bind(&payload.driver_id)
         .bind(&payload.trip_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to assign driver: {}", e)))?;
 
@@ -185,6 +188,7 @@ pub async fn assign_driver_to_trip(
         return Err(AppError::NotFound("Trip not found".to_string()));
     }
 
+    tx.commit().await.map_err(trip_status_error)?;
     Ok(Json(json!({
         "success": true,
         "message": "Driver assigned successfully"
@@ -205,12 +209,13 @@ pub async fn update_trip_status(
         return Err(AppError::BadRequest("Status is required".to_string()));
     }
 
-    let allowed_statuses = ["scheduled", "in_progress", "completed", "cancelled"];
-    if !allowed_statuses.contains(&status) {
-        return Err(AppError::BadRequest("Invalid trip status".to_string()));
-    }
-
-    record_trip_status(db.as_ref(), &trip_id, status, payload.expected_status.as_deref()).await?;
+    record_trip_status(
+        db.as_ref(),
+        &trip_id,
+        status,
+        payload.expected_status.as_deref(),
+    )
+    .await?;
 
     Ok(Json(json!({
         "success": true,
@@ -218,12 +223,17 @@ pub async fn update_trip_status(
     })))
 }
 
-async fn record_trip_status(
+pub(super) async fn record_trip_status(
     pool: &PgPool,
     trip_id: &str,
     status: &str,
     expected_status: Option<&str>,
 ) -> AppResult<()> {
+    let allowed_statuses = ["scheduled", "in_progress", "completed", "cancelled"];
+    if !allowed_statuses.contains(&status) {
+        return Err(AppError::BadRequest("Invalid trip status".to_string()));
+    }
+
     let mut tx = pool.begin().await.map_err(trip_status_error)?;
     // Serialize status changes for the same vehicle, including allocation returns.
     let car_id: String = sqlx::query_scalar(

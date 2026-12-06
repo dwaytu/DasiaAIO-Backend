@@ -1,9 +1,10 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     http::StatusCode,
     Json,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -23,56 +24,93 @@ pub struct PushSubscribeRequest {
     pub subscription: serde_json::Value,
 }
 
-// Get all notifications for a user
+const NOTIFICATION_PAGE_SIZE: u16 = 50;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationFeedQuery {
+    page_size: Option<u16>,
+    cursor: Option<String>,
+}
+
+fn parse_feed_cursor(raw: &str) -> AppResult<(DateTime<Utc>, &str)> {
+    let invalid = || AppError::BadRequest("Invalid notification cursor".into());
+    let (created_at, id) = raw.split_once('|').ok_or_else(invalid)?;
+    if created_at.len() > 40
+        || id.is_empty()
+        || id.chars().count() > 36
+        || id.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    let created_at = DateTime::parse_from_rfc3339(created_at)
+        .map_err(|_| invalid())?
+        .with_timezone(&Utc);
+    Ok((created_at, id))
+}
+
 pub async fn get_user_notifications(
     State(db): State<Arc<PgPool>>,
     headers: HeaderMap,
     Path(user_id): Path<String>,
+    Query(query): Query<NotificationFeedQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let _claims = utils::require_self_or_min_role(&headers, &user_id, "supervisor")?;
 
-    let notifications = sqlx::query_as::<_, Notification>(
+    let paginated = query.page_size.is_some() || query.cursor.is_some();
+    let page_size = query
+        .page_size
+        .unwrap_or(NOTIFICATION_PAGE_SIZE)
+        .clamp(1, NOTIFICATION_PAGE_SIZE);
+    let cursor = query.cursor.as_deref().map(parse_feed_cursor).transpose()?;
+    let (before_time, before_id) = match cursor {
+        Some((created_at, id)) => (Some(created_at), Some(id)),
+        None => (None, None),
+    };
+    let mut notifications = sqlx::query_as::<_, Notification>(
         "SELECT id, user_id, title, message, type as notification_type, related_shift_id, related_request_id, read, created_at, updated_at
          FROM notifications 
-         WHERE user_id = $1 
-         ORDER BY created_at DESC 
-         LIMIT 50",
+         WHERE user_id = $1
+           AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::varchar))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4",
     )
     .bind(&user_id)
+    .bind(before_time)
+    .bind(before_id)
+    .bind(i64::from(page_size) + i64::from(paginated))
     .fetch_all(db.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE user_id = $1")
-        .bind(&user_id)
-        .fetch_one(db.as_ref())
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Failed to count notifications: {}", e)))?;
-
-    let unread_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND read = false",
+    let (total, unread_count, current_unread_count): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE read = false),
+                COUNT(*) FILTER (WHERE read = false AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days')
+         FROM notifications WHERE user_id = $1",
     )
     .bind(&user_id)
     .fetch_one(db.as_ref())
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to count unread notifications: {}", e)))?;
+    .map_err(|e| AppError::DatabaseError(format!("Failed to count notifications: {e}")))?;
 
-    // The quick inbox is intentionally limited to current attention. Historical
-    // notifications remain available in the full inbox and are never modified here.
-    let current_unread_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND read = false AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'",
-    )
-    .bind(&user_id)
-    .fetch_one(db.as_ref())
-    .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to count current unread notifications: {}", e)))?;
-
-    Ok(Json(json!({
+    let next_cursor = if paginated && notifications.len() > usize::from(page_size) {
+        notifications.pop();
+        notifications
+            .last()
+            .map(|row| format!("{}|{}", row.created_at.to_rfc3339(), row.id))
+    } else {
+        None
+    };
+    let mut feed = json!({
         "total": total,
         "unreadCount": unread_count,
         "currentUnreadCount": current_unread_count,
         "notifications": notifications
-    })))
+    });
+    if paginated {
+        feed["nextCursor"] = json!(next_cursor);
+    }
+    Ok(Json(feed))
 }
 
 // Get unread notifications count for a user

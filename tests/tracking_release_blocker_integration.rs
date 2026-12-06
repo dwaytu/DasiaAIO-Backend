@@ -763,6 +763,81 @@ async fn tracking_points_for_guard_entity_require_server_location_consent(
 }
 
 #[tokio::test]
+async fn revoking_consent_keeps_prior_points_and_stops_new_person_points(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((base_url, client, pool)) = setup_context().await? else {
+        return Ok(());
+    };
+
+    for endpoint in ["heartbeat", "points"] {
+        let guard_id = test_user_id();
+        upsert_test_user(&pool, &guard_id, "guard", true, true).await?;
+        let guard_token = build_token("guard", &guard_id, true);
+        let point = json!({
+            "entityType": "guard",
+            "entityId": guard_id,
+            "status": "active",
+            "latitude": 7.071,
+            "longitude": 125.611,
+            "accuracyMeters": 8.0
+        });
+        let submit_point = || {
+            client
+                .post(format!("{base_url}/api/tracking/{endpoint}"))
+                .bearer_auth(&guard_token)
+                .json(&point)
+        };
+
+        let first = submit_point().send().await?;
+        assert_eq!(first.status(), StatusCode::CREATED, "{endpoint}");
+        let first = response_json(first).await;
+        let first_id = first["trackingId"].as_str().expect("recorded point ID");
+
+        let revoke = client
+            .post(format!("{base_url}/api/tracking/consent/revoke"))
+            .bearer_auth(&guard_token);
+        let (overlapping, revoked) = tokio::try_join!(submit_point().send(), revoke.send())?;
+        assert_eq!(revoked.status(), StatusCode::OK, "{endpoint}");
+        let expected_count: i64 = match overlapping.status() {
+            StatusCode::CREATED => 2,
+            StatusCode::FORBIDDEN => {
+                assert_eq!(
+                    response_json(overlapping).await["code"],
+                    "tracking_consent_required"
+                );
+                1
+            }
+            status => panic!("Unexpected {endpoint} response: {status}"),
+        };
+
+        let refused = submit_point().send().await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{endpoint}");
+        assert_eq!(
+            response_json(refused).await["code"],
+            "tracking_consent_required"
+        );
+
+        let (count, kept_first, after_revocation): (i64, bool, i64) = sqlx::query_as(
+            r#"SELECT COUNT(*), COALESCE(BOOL_OR(p.id = $2), false),
+                      COUNT(*) FILTER (WHERE p.recorded_at > u.location_tracking_consent_revoked_at)
+               FROM tracking_points p
+               JOIN users u ON u.id = p.user_id
+               WHERE p.user_id = $1"#,
+        )
+        .bind(&guard_id)
+        .bind(first_id)
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(count, expected_count, "{endpoint}");
+        assert!(kept_first, "{endpoint} lost an earlier accepted point");
+        assert_eq!(after_revocation, 0, "{endpoint}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn tracking_points_accept_admin_own_user_location() -> Result<(), Box<dyn std::error::Error>>
 {
     let Some((base_url, client, pool)) = setup_context().await? else {

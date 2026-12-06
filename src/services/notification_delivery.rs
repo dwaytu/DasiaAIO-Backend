@@ -46,7 +46,7 @@ pub(crate) fn validate_push_endpoint(raw: &str) -> Option<Url> {
     supported.then_some(url)
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 struct PendingNotification {
     id: String,
     user_id: String,
@@ -57,19 +57,22 @@ struct PendingNotification {
     push_sent_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
 struct EmailConfig {
     api_key: String,
     from: String,
+    client: reqwest::Client,
 }
 
-#[derive(Debug, Clone)]
 struct PushConfig {
     private_key: String,
     subject: String,
+    client: IsahcWebPushClient,
 }
 
-pub async fn run_notification_delivery_loop(pool: Arc<PgPool>) {
+pub async fn run_notification_delivery_loop(
+    pool: Arc<PgPool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let email_config = email_config();
     let push_config = push_config();
 
@@ -90,25 +93,19 @@ pub async fn run_notification_delivery_loop(pool: Arc<PgPool>) {
         );
     }
 
-    let push_client = match IsahcWebPushClient::new() {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::error!(error = ?error, "Failed to initialize push delivery client");
-            return;
-        }
-    };
-    loop {
+    while !*shutdown.borrow() {
         if let Err(error) = process_pending_notifications(
             pool.as_ref(),
             email_config.as_ref(),
             push_config.as_ref(),
-            &push_client,
         )
         .await
         {
             tracing::error!(error = %error, "Notification delivery pass failed");
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        if !crate::shutdown::wait_for_tick(&mut shutdown, tokio::time::sleep(POLL_INTERVAL)).await {
+            break;
+        }
     }
 }
 
@@ -127,7 +124,16 @@ fn email_config() -> Option<EmailConfig> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Sentinel DASIA <noreply@dasiasentinel.xyz>".to_string());
 
-    Some(EmailConfig { api_key, from })
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| tracing::error!(%error, "Failed to initialize email delivery client"))
+        .ok()?;
+    Some(EmailConfig {
+        api_key,
+        from,
+        client,
+    })
 }
 
 fn push_config() -> Option<PushConfig> {
@@ -144,6 +150,9 @@ fn push_config() -> Option<PushConfig> {
     Some(PushConfig {
         private_key,
         subject,
+        client: IsahcWebPushClient::new()
+            .map_err(|error| tracing::error!(?error, "Failed to initialize push delivery client"))
+            .ok()?,
     })
 }
 
@@ -162,65 +171,49 @@ async fn process_pending_notifications(
     pool: &PgPool,
     email: Option<&EmailConfig>,
     push: Option<&PushConfig>,
-    push_client: &IsahcWebPushClient,
 ) -> Result<(), String> {
     if email.is_none() && push.is_none() {
         return Ok(());
     }
 
-    let rows = sqlx::query(
+    for notification in pending_notifications(pool, email.is_some(), push.is_some())
+        .await
+        .map_err(|error| format!("failed to query pending notifications: {error}"))?
+    {
+        deliver_notification(pool, &notification, email, push).await;
+    }
+    Ok(())
+}
+
+async fn pending_notifications(
+    pool: &PgPool,
+    email_enabled: bool,
+    push_enabled: bool,
+) -> Result<Vec<PendingNotification>, sqlx::Error> {
+    sqlx::query_as(
         r#"SELECT n.id, n.user_id, u.email, n.title, n.message,
                   n.email_sent_at, n.push_sent_at
            FROM notifications n
            JOIN users u ON u.id = n.user_id
-           WHERE n.created_at >= CURRENT_TIMESTAMP - $1::INTERVAL
-             AND (n.email_sent_at IS NULL OR n.push_sent_at IS NULL)
+           WHERE n.created_at >= CURRENT_TIMESTAMP - $1::TEXT::INTERVAL
+             AND (($4 AND n.email_sent_at IS NULL) OR ($5 AND n.push_sent_at IS NULL))
              AND (n.delivery_last_attempt_at IS NULL
-                  OR n.delivery_last_attempt_at < CURRENT_TIMESTAMP - $2::INTERVAL)
+                  OR n.delivery_last_attempt_at < CURRENT_TIMESTAMP - $2::TEXT::INTERVAL)
              AND (n.type IS DISTINCT FROM 'post_check_prompt' OR EXISTS (
                  SELECT 1 FROM post_checks pc WHERE pc.id = n.id
                    AND pc.cancelled_at IS NULL AND pc.responded_at IS NULL
                    AND pc.missed_at IS NULL AND pc.due_at > CURRENT_TIMESTAMP
              ))
-           ORDER BY n.created_at ASC
+           ORDER BY n.created_at ASC, n.id ASC
            LIMIT $3"#,
     )
     .bind(LOOKBACK_INTERVAL)
     .bind(RETRY_INTERVAL)
     .bind(MAX_BATCH_SIZE)
+    .bind(email_enabled)
+    .bind(push_enabled)
     .fetch_all(pool)
     .await
-    .map_err(|error| format!("failed to query pending notifications: {error}"))?;
-
-    for row in rows {
-        let notification = PendingNotification {
-            id: row
-                .try_get("id")
-                .map_err(|error| format!("invalid notification id: {error}"))?,
-            user_id: row
-                .try_get("user_id")
-                .map_err(|error| format!("invalid notification user id: {error}"))?,
-            email: row
-                .try_get("email")
-                .map_err(|error| format!("invalid notification email: {error}"))?,
-            title: row
-                .try_get("title")
-                .map_err(|error| format!("invalid notification title: {error}"))?,
-            message: row
-                .try_get("message")
-                .map_err(|error| format!("invalid notification message: {error}"))?,
-            email_sent_at: row
-                .try_get("email_sent_at")
-                .map_err(|error| format!("invalid email delivery timestamp: {error}"))?,
-            push_sent_at: row
-                .try_get("push_sent_at")
-                .map_err(|error| format!("invalid push delivery timestamp: {error}"))?,
-        };
-
-        deliver_notification(pool, &notification, email, push, push_client).await;
-    }
-
-    Ok(())
 }
 
 async fn deliver_notification(
@@ -228,7 +221,6 @@ async fn deliver_notification(
     notification: &PendingNotification,
     email: Option<&EmailConfig>,
     push: Option<&PushConfig>,
-    push_client: &IsahcWebPushClient,
 ) {
     let mut attempted = false;
     let mut errors = Vec::new();
@@ -250,7 +242,7 @@ async fn deliver_notification(
     if notification.push_sent_at.is_none() {
         if let Some(config) = push {
             attempted = true;
-            match send_push(pool, config, notification, push_client).await {
+            match send_push(pool, config, notification).await {
                 Ok(()) => {
                     if let Err(error) = mark_push_sent(pool, &notification.id).await {
                         errors.push(error);
@@ -287,7 +279,8 @@ async fn send_email(
         escape_html(&notification.message)
     );
 
-    let response = reqwest::Client::new()
+    let response = config
+        .client
         .post("https://api.resend.com/emails")
         .header("Authorization", format!("Bearer {}", config.api_key))
         .json(&json!({
@@ -311,7 +304,6 @@ async fn send_push(
     pool: &PgPool,
     config: &PushConfig,
     notification: &PendingNotification,
-    client: &IsahcWebPushClient,
 ) -> Result<(), String> {
     let subscriptions =
         sqlx::query("SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = $1")
@@ -368,16 +360,13 @@ async fn send_push(
         message_builder.set_payload(ContentEncoding::Aes128Gcm, &payload);
         message_builder.set_vapid_signature(signature);
 
-        match client
-            .send(
-                message_builder
-                    .build()
-                    .map_err(|error| format!("failed to build push message: {error:?}"))?,
-            )
-            .await
-        {
-            Ok(()) => delivered += 1,
-            Err(error) => failures.push(format!("{error:?}")),
+        let message = message_builder
+            .build()
+            .map_err(|_| "failed to build push message".to_string())?;
+        match tokio::time::timeout(Duration::from_secs(10), config.client.send(message)).await {
+            Ok(Ok(())) => delivered += 1,
+            Ok(Err(_)) => failures.push("push provider rejected the request"),
+            Err(_) => failures.push("push provider request timed out"),
         }
     }
 
@@ -456,7 +445,46 @@ fn escape_html(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_html, validate_push_endpoint};
+    use super::{escape_html, pending_notifications, validate_push_endpoint, MAX_BATCH_SIZE};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn delivery_batch_selects_pending_enabled_channels(pool: PgPool) -> sqlx::Result<()> {
+        sqlx::raw_sql(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE notifications (
+                 id TEXT PRIMARY KEY, user_id TEXT, title TEXT, message TEXT, type TEXT,
+                 created_at TIMESTAMPTZ, delivery_last_attempt_at TIMESTAMPTZ,
+                 email_sent_at TIMESTAMPTZ, push_sent_at TIMESTAMPTZ
+             );
+             CREATE TABLE post_checks (
+                 id TEXT, cancelled_at TIMESTAMPTZ, responded_at TIMESTAMPTZ,
+                 missed_at TIMESTAMPTZ, due_at TIMESTAMPTZ
+             );
+             INSERT INTO users VALUES ('recipient', 'recipient@example.test');
+             INSERT INTO notifications
+             SELECT 'old-' || id, 'recipient', '', '', NULL, NOW() - INTERVAL '1 hour',
+                    NULL, NOW(), NULL
+             FROM generate_series(1, 60) id;
+             INSERT INTO notifications VALUES
+                 ('new', 'recipient', '', '', NULL, NOW(), NULL, NULL, NOW()),
+                 ('retry', 'recipient', '', '', NULL, NOW(), NOW(), NULL, NULL),
+                 ('cancelled', 'recipient', '', '', 'post_check_prompt', NOW(), NULL, NULL, NULL);
+             INSERT INTO post_checks VALUES ('cancelled', NOW(), NULL, NULL, NOW() + INTERVAL '1 hour');",
+        )
+        .execute(&pool)
+        .await?;
+
+        let email = pending_notifications(&pool, true, false).await?;
+        assert_eq!(email.len(), 1);
+        assert_eq!(email[0].id, "new");
+        let push = pending_notifications(&pool, false, true).await?;
+        assert_eq!(push.len() as i64, MAX_BATCH_SIZE);
+        assert!(push.iter().all(|row| row.id.starts_with("old-")));
+        assert!(pending_notifications(&pool, false, false).await?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn web_push_accepts_supported_provider_urls() {

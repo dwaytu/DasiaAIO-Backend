@@ -27,6 +27,7 @@ pub async fn schedule_maintenance(
 
     let id = Uuid::new_v4().to_string();
     let now = Utc::now();
+    let mut tx = db.begin().await.map_err(maintenance_transaction_error)?;
 
     let rec = sqlx::query_as::<_, FirearmMaintenance>(
         r#"
@@ -46,17 +47,18 @@ pub async fn schedule_maintenance(
     .bind(payload.cost.as_deref())
     .bind(payload.notes.as_deref())
     .bind(now)
-    .fetch_one(db.as_ref())
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to schedule maintenance: {}", e)))?;
 
     // Mark firearm as under maintenance
     sqlx::query("UPDATE firearms SET status = 'maintenance', updated_at = NOW() WHERE id = $1")
         .bind(&payload.firearm_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to update firearm: {}", e)))?;
 
+    tx.commit().await.map_err(maintenance_transaction_error)?;
     Ok((StatusCode::CREATED, Json(rec)))
 }
 
@@ -134,12 +136,13 @@ pub async fn complete_maintenance(
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
     let now = Utc::now();
+    let mut tx = db.begin().await.map_err(maintenance_transaction_error)?;
 
     // Get firearm_id so we can restore its status
     let firearm_id: String =
         sqlx::query_scalar("SELECT firearm_id FROM firearm_maintenance WHERE id = $1")
             .bind(&maintenance_id)
-            .fetch_optional(db.as_ref())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
             .ok_or_else(|| AppError::NotFound("Maintenance record not found".to_string()))?;
@@ -162,16 +165,21 @@ pub async fn complete_maintenance(
     .bind(payload.cost.as_deref())
     .bind(payload.notes.as_deref())
     .bind(&maintenance_id)
-    .fetch_one(db.as_ref())
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to complete maintenance: {}", e)))?;
 
     // Restore firearm to available
     sqlx::query("UPDATE firearms SET status = 'available', updated_at = NOW() WHERE id = $1")
         .bind(&firearm_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to restore firearm: {}", e)))?;
 
+    tx.commit().await.map_err(maintenance_transaction_error)?;
     Ok(Json(rec))
+}
+
+fn maintenance_transaction_error(error: sqlx::Error) -> AppError {
+    AppError::DatabaseError(format!("Failed to save maintenance transaction: {error}"))
 }

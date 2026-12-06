@@ -6,7 +6,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 
 use crate::{
@@ -18,39 +18,10 @@ use crate::{
     services::{
         attendance_policy::{self, database_error as attendance_database_error, server_time},
         shift_alert_service::check_in_grace_minutes,
-        shift_relief,
+        shift_relief::{self, guard_has_shift_conflict},
     },
     utils,
 };
-
-async fn guard_has_shift_conflict(
-    tx: &mut Transaction<'_, Postgres>,
-    guard_id: &str,
-    start_time: chrono::DateTime<chrono::Utc>,
-    end_time: chrono::DateTime<chrono::Utc>,
-    exclude_shift_id: Option<&str>,
-) -> AppResult<bool> {
-    let conflict = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS (
-               SELECT 1
-               FROM shifts s
-               WHERE s.guard_id = $1
-                 AND ($4::text IS NULL OR s.id <> $4)
-                 AND s.status IN ('scheduled', 'in_progress', 'active')
-                 AND s.start_time < $3
-                 AND s.end_time > $2
-           )"#,
-    )
-    .bind(guard_id)
-    .bind(start_time)
-    .bind(end_time)
-    .bind(exclude_shift_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to evaluate shift conflict: {}", e)))?;
-
-    Ok(conflict)
-}
 
 fn is_approved_guard(role: &str, verified: bool, approval_status: &str) -> bool {
     utils::normalize_role(role) == "guard"
@@ -83,10 +54,7 @@ fn normalize_readiness_items(items: &[String]) -> AppResult<Vec<String>> {
     Ok(normalized)
 }
 
-async fn lock_approved_guard(
-    tx: &mut Transaction<'_, Postgres>,
-    guard_id: &str,
-) -> AppResult<()> {
+async fn lock_approved_guard(tx: &mut Transaction<'_, Postgres>, guard_id: &str) -> AppResult<()> {
     let guard = sqlx::query(
         "SELECT role, COALESCE(verified, false) AS verified, \
                 COALESCE(approval_status, 'approved') AS approval_status \
@@ -202,6 +170,31 @@ struct AttendanceShift {
     status: String,
 }
 
+async fn lock_shift(
+    tx: &mut Transaction<'_, Postgres>,
+    shift_id: &str,
+) -> AppResult<AttendanceShift> {
+    sqlx::query_as(
+        "SELECT guard_id, client_site, start_time, end_time, status FROM shifts WHERE id = $1 FOR UPDATE",
+    )
+    .bind(shift_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(attendance_database_error)?
+    .ok_or_else(|| AppError::NotFound("Shift not found".to_string()))
+}
+
+async fn shift_has_attendance(
+    tx: &mut Transaction<'_, Postgres>,
+    shift_id: &str,
+) -> AppResult<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance WHERE shift_id = $1)")
+        .bind(shift_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(attendance_database_error)
+}
+
 pub(crate) async fn record_check_in(
     db: &PgPool,
     guard_id: &str,
@@ -213,14 +206,7 @@ pub(crate) async fn record_check_in(
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to start check-in: {}", e)))?;
 
-    let shift = sqlx::query_as::<_, AttendanceShift>(
-        "SELECT guard_id, client_site, start_time, end_time, status FROM shifts WHERE id = $1 FOR UPDATE",
-    )
-    .bind(shift_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(attendance_database_error)?
-    .ok_or_else(|| AppError::NotFound("Shift not found".to_string()))?;
+    let shift = lock_shift(&mut tx, shift_id).await?;
     if shift.guard_id != guard_id {
         return Err(AppError::Forbidden(
             "Guard can only check in for their assigned shift".to_string(),
@@ -558,7 +544,12 @@ pub async fn detect_no_shows(
         let available_guards = sqlx::query_as::<_, AvailableGuard>(
             "SELECT DISTINCT u.id, u.username, u.full_name 
              FROM users u
-             LEFT JOIN guard_availability ga ON u.id = ga.guard_id
+             LEFT JOIN LATERAL (
+                 SELECT available FROM guard_availability
+                 WHERE guard_id = u.id
+                 ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+                 LIMIT 1
+             ) ga ON TRUE
              WHERE u.id != $1 
              AND u.role IN ('guard') 
              AND u.verified = true
@@ -704,13 +695,7 @@ pub async fn confirm_replacement(
         ));
     }
 
-    let has_attendance: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance WHERE shift_id = $1)")
-            .bind(&payload.shift_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(replacement_database_error)?;
-    if has_attendance {
+    if shift_has_attendance(&mut tx, &payload.shift_id).await? {
         return Err(AppError::Conflict(
             "Attendance is already recorded for this shift.".to_string(),
         ));
@@ -892,25 +877,13 @@ async fn lock_unattended_replacement_shift(
     tx: &mut Transaction<'_, Postgres>,
     shift_id: &str,
 ) -> AppResult<AttendanceShift> {
-    lock_unlinked_shift(tx, shift_id).await?;
-    let has_attendance: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance WHERE shift_id = $1)")
-            .bind(shift_id)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(replacement_database_error)?;
-    if has_attendance {
+    let shift = lock_unlinked_shift(tx, shift_id).await?;
+    if shift_has_attendance(tx, shift_id).await? {
         return Err(AppError::Conflict(
             "Use Request reliever to arrange coverage for a checked-in guard.".into(),
         ));
     }
-    sqlx::query_as(
-        "SELECT guard_id, client_site, start_time, end_time, status FROM shifts WHERE id = $1",
-    )
-    .bind(shift_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(replacement_database_error)
+    Ok(shift)
 }
 
 pub async fn set_availability(
@@ -924,14 +897,17 @@ pub async fn set_availability(
 
     let _claims = utils::require_self_or_min_role(&headers, &payload.guard_id, "supervisor")?;
 
+    let mut tx = db.begin().await.map_err(attendance_database_error)?;
     // Availability is a guard status. Supervisors can update it for operations,
     // but the target account must still be a guard.
-    let guard_role = sqlx::query_scalar::<_, String>("SELECT role FROM users WHERE id = $1")
-        .bind(&payload.guard_id)
-        .fetch_optional(db.as_ref())
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
-        .ok_or_else(|| AppError::NotFound("Guard not found".to_string()))?;
+    // Lock the same guard row as staffing validation, including on first insert.
+    let guard_role =
+        sqlx::query_scalar::<_, String>("SELECT role FROM users WHERE id = $1 FOR UPDATE")
+            .bind(&payload.guard_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(attendance_database_error)?
+            .ok_or_else(|| AppError::NotFound("Guard not found".to_string()))?;
 
     if utils::normalize_role(&guard_role) != "guard" {
         return Err(AppError::BadRequest(
@@ -954,29 +930,31 @@ pub async fn set_availability(
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
-    // Check if availability record exists
-    let existing = sqlx::query(
-        "SELECT id FROM guard_availability WHERE guard_id = $1 ORDER BY created_at DESC LIMIT 1",
+    let existing = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM guard_availability
+         WHERE guard_id = $1
+         ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+         LIMIT 1",
     )
     .bind(&payload.guard_id)
-    .fetch_optional(db.as_ref())
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?;
+    .map_err(attendance_database_error)?;
 
-    if existing.is_some() {
-        // Update existing record
+    if let Some(id) = existing {
+        // Preserve legacy history when more than one row already exists.
         sqlx::query(
             "UPDATE guard_availability 
              SET available = $1, available_from = $2, available_to = $3, notes = $4,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE guard_id = $5",
+                 updated_at = GREATEST(updated_at, clock_timestamp())
+             WHERE id = $5",
         )
         .bind(available)
         .bind(payload.available_from)
         .bind(payload.available_to)
         .bind(notes)
-        .bind(&payload.guard_id)
-        .execute(db.as_ref())
+        .bind(id)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to update availability: {}", e)))?;
     } else {
@@ -993,10 +971,12 @@ pub async fn set_availability(
         .bind(payload.available_from)
         .bind(payload.available_to)
         .bind(notes)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to create availability: {}", e)))?;
     }
+
+    tx.commit().await.map_err(attendance_database_error)?;
 
     Ok(Json(json!({
         "message": "Guard availability updated successfully"
@@ -1100,7 +1080,7 @@ pub async fn get_guard_availability(
         "SELECT id, guard_id, available, available_from, available_to, notes, created_at, updated_at 
          FROM guard_availability 
          WHERE guard_id = $1 
-         ORDER BY created_at DESC 
+         ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
          LIMIT 1"
     )
     .bind(&guard_id)
@@ -1132,7 +1112,11 @@ pub struct ReadinessQuery {
     pub shift_id: String,
 }
 
-async fn verify_guard_shift(db: &PgPool, guard_id: &str, shift_id: &str) -> AppResult<()> {
+async fn verify_guard_shift<'e>(
+    db: impl PgExecutor<'e>,
+    guard_id: &str,
+    shift_id: &str,
+) -> AppResult<()> {
     let guard_role = sqlx::query_scalar::<_, String>(
         "SELECT u.role
          FROM shifts s
@@ -1230,7 +1214,14 @@ pub async fn set_guard_shift_readiness(
 
     let _claims = utils::require_self_or_min_role(&headers, &payload.guard_id, "supervisor")?;
     let checked_items = normalize_readiness_items(&payload.checked_items)?;
-    verify_guard_shift(db.as_ref(), &payload.guard_id, &payload.shift_id).await?;
+    let mut tx = db.begin().await.map_err(attendance_database_error)?;
+    lock_shift(&mut tx, &payload.shift_id)
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(_) => AppError::NotFound("Assigned shift not found".into()),
+            other => other,
+        })?;
+    verify_guard_shift(&mut *tx, &payload.guard_id, &payload.shift_id).await?;
 
     let notes = payload
         .notes
@@ -1261,9 +1252,10 @@ pub async fn set_guard_shift_readiness(
     .bind(&payload.guard_id)
     .bind(checked_items_json)
     .bind(notes)
-    .execute(db.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to save shift readiness: {}", e)))?;
+    tx.commit().await.map_err(attendance_database_error)?;
     let ready = checked_items.len() == READINESS_ITEMS.len();
 
     Ok(Json(json!({
@@ -1437,7 +1429,7 @@ pub async fn get_all_shifts(
              SELECT available, updated_at
              FROM guard_availability
              WHERE guard_id = s.guard_id
-             ORDER BY updated_at DESC
+             ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
              LIMIT 1
          ) ga ON true
          LEFT JOIN guard_shift_readiness gsr
@@ -1500,7 +1492,16 @@ pub async fn update_shift(
     }
 
     let mut tx = db.begin().await.map_err(attendance_database_error)?;
-    lock_unlinked_shift(&mut tx, &shift_id).await?;
+    let shift = lock_unlinked_shift(&mut tx, &shift_id).await?;
+    let assignment_changed = shift.guard_id != payload.guard_id
+        || shift.client_site != payload.client_site
+        || shift.start_time != start_time
+        || shift.end_time != end_time;
+    if assignment_changed && shift_has_attendance(&mut tx, &shift_id).await? {
+        return Err(AppError::Conflict(
+            "Cannot change a shift with recorded attendance.".into(),
+        ));
+    }
     lock_approved_guard(&mut tx, &payload.guard_id).await?;
     if guard_has_shift_conflict(
         &mut tx,
@@ -1546,6 +1547,11 @@ pub async fn delete_shift(
 
     let mut tx = db.begin().await.map_err(attendance_database_error)?;
     lock_unlinked_shift(&mut tx, &shift_id).await?;
+    if shift_has_attendance(&mut tx, &shift_id).await? {
+        return Err(AppError::Conflict(
+            "Cannot delete a shift with recorded attendance.".into(),
+        ));
+    }
     sqlx::query("DELETE FROM shifts WHERE id = $1")
         .bind(&shift_id)
         .execute(&mut *tx)
@@ -1558,13 +1564,11 @@ pub async fn delete_shift(
     })))
 }
 
-async fn lock_unlinked_shift(tx: &mut Transaction<'_, Postgres>, shift_id: &str) -> AppResult<()> {
-    sqlx::query_scalar::<_, String>("SELECT id FROM shifts WHERE id = $1 FOR UPDATE")
-        .bind(shift_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(attendance_database_error)?
-        .ok_or_else(|| AppError::NotFound("Shift not found".into()))?;
+async fn lock_unlinked_shift(
+    tx: &mut Transaction<'_, Postgres>,
+    shift_id: &str,
+) -> AppResult<AttendanceShift> {
+    let shift = lock_shift(tx, shift_id).await?;
     let has_relief_request: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM shift_relief_requests WHERE shift_id = $1 OR relief_shift_id = $1)",
     )
@@ -1577,7 +1581,7 @@ async fn lock_unlinked_shift(tx: &mut Transaction<'_, Postgres>, shift_id: &str)
             "This shift has a relief record. Use the relief queue to manage coverage.".into(),
         ));
     }
-    Ok(())
+    Ok(shift)
 }
 
 #[cfg(test)]
@@ -1606,6 +1610,60 @@ mod tests {
 
         let duplicate = vec!["uniform".to_string(), "UNIFORM".to_string()];
         assert!(normalize_readiness_items(&duplicate).is_err());
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated PostgreSQL instance"]
+    async fn concurrent_availability_updates_preserve_one_current_record(pool: PgPool) {
+        crate::db::run_migrations(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password, role, verified, full_name, phone_number)
+             VALUES ('guard', 'guard', 'guard@example.test', 'fixture', 'guard', true, 'Fixture Guard', '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token =
+            utils::generate_access_token("guard", "guard@example.test", "guard", true).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let state = State(Arc::new(pool.clone()));
+        let write = |available, note: &str| {
+            set_availability(
+                state.clone(),
+                headers.clone(),
+                Json(SetAvailabilityRequest {
+                    guard_id: "guard".into(),
+                    available: Some(available),
+                    available_from: None,
+                    available_to: None,
+                    notes: Some(note.into()),
+                }),
+            )
+        };
+        let (first, second) = tokio::join!(write(true, "available"), write(false, "unavailable"));
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        let stored: Vec<(bool, String)> = sqlx::query_as(
+            "SELECT available, notes FROM guard_availability WHERE guard_id = 'guard'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.len(), 1);
+        let Json(current) = get_guard_availability(state, headers, Path("guard".into()))
+            .await
+            .unwrap();
+        assert_eq!(current["available"], stored[0].0);
+        assert_eq!(current["notes"], stored[0].1);
+        assert_eq!(
+            current["notes"],
+            if stored[0].0 {
+                "available"
+            } else {
+                "unavailable"
+            }
+        );
     }
 
     #[sqlx::test(migrations = false)]
@@ -1700,6 +1758,104 @@ mod tests {
         assert_eq!(duplicate_status, StatusCode::OK);
         assert_eq!(check_in_result["attendanceId"], repeated["attendanceId"]);
         let attendance_id = check_in_result["attendanceId"].as_str().unwrap();
+        let scheduled: (DateTime<Utc>, DateTime<Utc>) =
+            sqlx::query_as("SELECT start_time, end_time FROM shifts WHERE id = 'fixture-shift'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let edit = |shift: &str, guard_id: &str, site: &str, end_time: DateTime<Utc>| {
+            update_shift(
+                State(Arc::new(pool.clone())),
+                auth_headers(&leader),
+                Path(shift.to_string()),
+                Json(CreateShiftRequest {
+                    guard_id: guard_id.to_string(),
+                    client_site: site.to_string(),
+                    start_time: scheduled.0.to_rfc3339(),
+                    end_time: end_time.to_rfc3339(),
+                }),
+            )
+        };
+        let remove = |shift: &str| {
+            delete_shift(
+                State(Arc::new(pool.clone())),
+                auth_headers(&leader),
+                Path(shift.to_string()),
+            )
+        };
+        for (new_guard, new_site, new_end) in [
+            ("other", " fixture post ", scheduled.1),
+            ("guard", "other-site", scheduled.1),
+            ("guard", " fixture post ", scheduled.1 + Duration::hours(1)),
+        ] {
+            assert!(matches!(
+                edit("fixture-shift", new_guard, new_site, new_end).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
+        assert!(matches!(
+            remove("fixture-shift").await,
+            Err(AppError::Conflict(_))
+        ));
+        let recorded: (String, String, String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT a.id, s.guard_id, s.client_site, s.start_time, s.end_time
+             FROM shifts s JOIN attendance a ON a.shift_id = s.id
+             WHERE s.id = 'fixture-shift'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                attendance_id.to_string(),
+                "guard".into(),
+                " fixture post ".into(),
+                scheduled.0,
+                scheduled.1,
+            )
+        );
+        sqlx::query(
+            "INSERT INTO shifts (id, guard_id, client_site, start_time, end_time, status)
+             VALUES ('untouched-shift', 'other', 'Other Post', $1, $2, 'scheduled')",
+        )
+        .bind(scheduled.0)
+        .bind(scheduled.1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let Json(edited) = edit("untouched-shift", "other", "Fixture Post", scheduled.1)
+            .await
+            .unwrap();
+        assert_eq!(edited["message"], "Shift updated successfully");
+        let Json(removed) = remove("untouched-shift").await.unwrap();
+        assert_eq!(removed["message"], "Shift deleted successfully");
+
+        let dtr = |page, guard_id: &str| {
+            super::super::dtr::get_dtr_report(
+                State(Arc::new(pool.clone())),
+                auth_headers(&leader),
+                Query(super::super::dtr::DtrQuery {
+                    guard_id: Some(guard_id.to_string()),
+                    from: None,
+                    to: None,
+                    site: None,
+                    status: Some("checked_in".into()),
+                    page: Some(page),
+                    page_size: Some(1),
+                }),
+            )
+        };
+        let Json(first) = dtr(1, "guard").await.unwrap();
+        assert_eq!(first["items"][0]["attendanceId"], attendance_id);
+        assert_eq!(first["total"], 1);
+        let Json(tail) = dtr(2, "guard").await.unwrap();
+        assert_eq!(tail["total"], 1);
+        assert_eq!(tail["items"], json!([]));
+        let Json(empty) = dtr(1, "other").await.unwrap();
+        assert_eq!(empty["total"], 0);
+        assert_eq!(empty["items"], json!([]));
+
         let legacy_replacement = |actor| {
             request_replacement(
                 State(Arc::new(pool.clone())),
@@ -1804,66 +1960,141 @@ mod tests {
              VALUES ('target', 'original', 'Fixture Post', NOW() - INTERVAL '45 minutes', NOW() + INTERVAL '2 hours', 'scheduled')
              RETURNING updated_at, start_time",
         ).fetch_one(&pool).await.unwrap();
-        let leader_token = utils::generate_access_token("leader", "leader@example.test", "supervisor", true).unwrap();
+        let leader_token =
+            utils::generate_access_token("leader", "leader@example.test", "supervisor", true)
+                .unwrap();
         let mut headers = HeaderMap::new();
-        headers.insert("Authorization", format!("Bearer {leader_token}").parse().unwrap());
-        let Json(before) = get_all_shifts(State(Arc::new(pool.clone())), headers, Query(AllShiftsQuery {
-            page: None, page_size: None, scope: Some("today".into()),
-        })).await.unwrap();
+        headers.insert(
+            "Authorization",
+            format!("Bearer {leader_token}").parse().unwrap(),
+        );
+        let Json(before) = get_all_shifts(
+            State(Arc::new(pool.clone())),
+            headers,
+            Query(AllShiftsQuery {
+                page: None,
+                page_size: None,
+                scope: Some("today".into()),
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(before["shifts"][0]["missed_check_in"], true);
         assert_eq!(before["shifts"][0]["replacement_eligible"], true);
         assert_eq!(before["shifts"][0]["replacement_site_id"], "site");
         let submit = |id: &str, role: &str, confirmed: bool| {
-            let token = utils::generate_access_token(id, "fixture@example.test", role, true).unwrap();
+            let token =
+                utils::generate_access_token(id, "fixture@example.test", role, true).unwrap();
             let mut headers = HeaderMap::new();
             headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-            confirm_replacement(State(Arc::new(pool.clone())), headers, Json(ConfirmReplacementRequest {
-                shift_id: "target".into(), original_guard_id: "original".into(), replacement_guard_id: "replacement".into(),
-                shift_updated_at: version, confirmed_available: confirmed,
-            }))
+            confirm_replacement(
+                State(Arc::new(pool.clone())),
+                headers,
+                Json(ConfirmReplacementRequest {
+                    shift_id: "target".into(),
+                    original_guard_id: "original".into(),
+                    replacement_guard_id: "replacement".into(),
+                    shift_updated_at: version,
+                    confirmed_available: confirmed,
+                }),
+            )
         };
-        assert!(matches!(submit("original", "guard", true).await, Err(AppError::Forbidden(_))));
-        assert!(matches!(submit("leader", "supervisor", false).await, Err(AppError::BadRequest(_))));
-        let (first, second) = tokio::join!(submit("leader", "supervisor", true), submit("leader", "supervisor", true));
-        assert!(matches!((first, second), (Ok(_), Err(AppError::Conflict(_))) | (Err(AppError::Conflict(_)), Ok(_))));
+        assert!(matches!(
+            submit("original", "guard", true).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            submit("leader", "supervisor", false).await,
+            Err(AppError::BadRequest(_))
+        ));
+        let (first, second) = tokio::join!(
+            submit("leader", "supervisor", true),
+            submit("leader", "supervisor", true)
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(AppError::Conflict(_))) | (Err(AppError::Conflict(_)), Ok(_))
+        ));
 
         let (assigned, starts_at, status): (String, DateTime<Utc>, String) = sqlx::query_as(
             "SELECT guard_id, start_time, replacement_status FROM shifts WHERE id = 'target'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!((assigned.as_str(), status.as_str()), ("replacement", "accepted"));
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (assigned.as_str(), status.as_str()),
+            ("replacement", "accepted")
+        );
         assert!(starts_at > original_start);
         let audit: (i64, Option<String>) = sqlx::query_as(
             "SELECT COUNT(*), MAX(metadata->>'originalGuardId') FROM audit_logs WHERE action_key = 'shift.replacement.confirmed' AND entity_id = 'target'",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(audit, (1, Some("original".into())));
-        let attendance: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attendance WHERE shift_id = 'target'")
-            .fetch_one(&pool).await.unwrap();
+        let attendance: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM attendance WHERE shift_id = 'target'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(attendance, 0);
 
         let retry_handoff = |shift_updated_at: DateTime<Utc>| {
             let mut headers = HeaderMap::new();
-            headers.insert("Authorization", format!("Bearer {leader_token}").parse().unwrap());
-            confirm_replacement(State(Arc::new(pool.clone())), headers, Json(ConfirmReplacementRequest {
-                shift_id: "target".into(), original_guard_id: "replacement".into(), replacement_guard_id: "backup".into(),
-                shift_updated_at, confirmed_available: true,
-            }))
+            headers.insert(
+                "Authorization",
+                format!("Bearer {leader_token}").parse().unwrap(),
+            );
+            confirm_replacement(
+                State(Arc::new(pool.clone())),
+                headers,
+                Json(ConfirmReplacementRequest {
+                    shift_id: "target".into(),
+                    original_guard_id: "replacement".into(),
+                    replacement_guard_id: "backup".into(),
+                    shift_updated_at,
+                    confirmed_available: true,
+                }),
+            )
         };
-        assert!(matches!(retry_handoff(starts_at).await, Err(AppError::Conflict(_))));
+        assert!(matches!(
+            retry_handoff(starts_at).await,
+            Err(AppError::Conflict(_))
+        ));
 
         let overdue_version: DateTime<Utc> = sqlx::query_scalar(
             "UPDATE shifts SET start_time = NOW() - INTERVAL '20 minutes', updated_at = NOW()
              WHERE id = 'target' RETURNING updated_at",
-        ).fetch_one(&pool).await.unwrap();
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let mut headers = HeaderMap::new();
-        headers.insert("Authorization", format!("Bearer {leader_token}").parse().unwrap());
-        let Json(overdue) = get_all_shifts(State(Arc::new(pool.clone())), headers, Query(AllShiftsQuery {
-            page: None, page_size: None, scope: Some("today".into()),
-        })).await.unwrap();
+        headers.insert(
+            "Authorization",
+            format!("Bearer {leader_token}").parse().unwrap(),
+        );
+        let Json(overdue) = get_all_shifts(
+            State(Arc::new(pool.clone())),
+            headers,
+            Query(AllShiftsQuery {
+                page: None,
+                page_size: None,
+                scope: Some("today".into()),
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(overdue["shifts"][0]["replacement_eligible"], true);
         assert_eq!(overdue["shifts"][0]["guard_id"], "replacement");
-        let candidates = crate::services::replacement_scoring_service::suggest_shift_replacement(&pool, "site", "target").await.unwrap();
+        let candidates = crate::services::replacement_scoring_service::suggest_shift_replacement(
+            &pool, "site", "target",
+        )
+        .await
+        .unwrap();
         assert!(candidates.iter().any(|guard| guard.guard_id == "backup"));
-        assert!(!candidates.iter().any(|guard| guard.guard_id == "replacement"));
+        assert!(!candidates
+            .iter()
+            .any(|guard| guard.guard_id == "replacement"));
         let _ = retry_handoff(overdue_version).await.unwrap();
         let previous_guards: Vec<String> = sqlx::query_scalar(
             "SELECT absent_guard_id FROM smart_guard_replacements WHERE shift_id = 'target' ORDER BY created_at",

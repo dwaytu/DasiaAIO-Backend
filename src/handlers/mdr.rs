@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use std::sync::Arc;
 
 use crate::{
@@ -18,8 +18,8 @@ use crate::{
     utils,
 };
 
-async fn insert_mdr_audit_event(
-    pool: &PgPool,
+async fn insert_mdr_audit_event<'e>(
+    executor: impl PgExecutor<'e>,
     actor_user_id: Option<&str>,
     action_key: &str,
     entity_type: &str,
@@ -27,8 +27,8 @@ async fn insert_mdr_audit_event(
     result: &str,
     reason: Option<&str>,
     metadata: serde_json::Value,
-) {
-    let _ = sqlx::query(
+) -> AppResult<()> {
+    sqlx::query(
         "INSERT INTO audit_logs (id, actor_user_id, action_key, entity_type, entity_id, result, reason, metadata) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(utils::generate_id())
@@ -39,8 +39,10 @@ async fn insert_mdr_audit_event(
     .bind(result)
     .bind(reason)
     .bind(metadata)
-    .execute(pool)
-    .await;
+    .execute(executor)
+    .await
+    .map_err(|error| AppError::DatabaseError(format!("Failed to record MDR audit event: {error}")))?;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,7 +163,13 @@ pub async fn import_mdr(
         ));
     }
 
+    let total_rows = i32::try_from(all_rows.len())
+        .map_err(|_| AppError::BadRequest("MDR import has too many rows".into()))?;
     let batch_id = utils::generate_id();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| AppError::DatabaseError(error.to_string()))?;
     sqlx::query(
         "INSERT INTO mdr_import_batches (id, filename, report_month, branch, uploaded_by, status, total_rows) VALUES ($1, $2, $3, $4, $5, 'staging', $6)",
     )
@@ -170,8 +178,8 @@ pub async fn import_mdr(
     .bind(&body.report_month)
     .bind(&body.branch)
     .bind(&claims.sub)
-    .bind(all_rows.len() as i32)
-    .execute(pool.as_ref())
+    .bind(total_rows)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to create batch: {}", e)))?;
 
@@ -365,15 +373,15 @@ pub async fn import_mdr(
             ))
         })?)
         .bind(serde_json::Value::Array(quality_flags))
-        .execute(pool.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to insert staging row: {}", e)))?;
     }
 
-    let summary = mdr_import_service::match_staging_rows(pool.as_ref(), &batch_id).await?;
+    let summary = mdr_import_service::match_staging_rows(&mut tx, &batch_id).await?;
 
     insert_mdr_audit_event(
-        pool.as_ref(),
+        &mut *tx,
         Some(&claims.sub),
         "mdr.batch.import",
         "mdr_import_batch",
@@ -391,7 +399,10 @@ pub async fn import_mdr(
             "errors": summary.errors,
         }),
     )
-    .await;
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|error| AppError::DatabaseError(error.to_string()))?;
 
     Ok(Json(json!({
         "batchId": batch_id,
@@ -425,7 +436,7 @@ pub async fn export_current_resources(
     let claims = utils::require_min_role(&headers, "admin")?;
     let export = mdr_resource_service::export_current_resources(pool.as_ref()).await?;
 
-    insert_mdr_audit_event(
+    if insert_mdr_audit_event(
         pool.as_ref(),
         Some(&claims.sub),
         "mdr.resources.export",
@@ -439,7 +450,14 @@ pub async fn export_current_resources(
             "vehicles": export.counts.vehicles,
         }),
     )
-    .await;
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            action = "mdr.resources.export",
+            "Failed to record MDR audit event"
+        );
+    }
 
     Ok((
         StatusCode::OK,
@@ -619,7 +637,18 @@ pub async fn get_batch_review(
 
 #[cfg(test)]
 mod tests {
-    use super::{json, workbook_review_payload};
+    use super::{
+        commit_batch, import_mdr, json, reject_batch, resolve_staging_row, workbook_review_payload,
+        MdrImportRequest, ResolveRequest,
+    };
+    use crate::{error::AppError, utils};
+    use axum::{
+        extract::{Path, State},
+        http::{header, HeaderMap, StatusCode},
+        Json,
+    };
+    use sqlx::PgPool;
+    use std::sync::Arc;
 
     #[test]
     fn batch_review_exposes_only_display_fields_from_workbook_payload() {
@@ -655,6 +684,227 @@ mod tests {
             None
         );
     }
+
+    fn roster_import(sheets: serde_json::Value) -> Json<MdrImportRequest> {
+        Json(
+            serde_json::from_value(json!({
+                "filename": "fictional-roster.xlsx",
+                "reportMonth": "2030-01",
+                "sheets": {
+                    "mainRoster": sheets,
+                    "supplementary": [],
+                    "pullOut": [],
+                    "returnedFirearms": [],
+                },
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn ignore_roster_row() -> Json<ResolveRequest> {
+        Json(ResolveRequest {
+            match_status: "ignored".to_string(),
+            matched_guard_id: None,
+            matched_firearm_id: None,
+            matched_client_id: None,
+            resolution_note: Some("Reviewed fictional row".to_string()),
+        })
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated PostgreSQL instance"]
+    async fn mdr_roster_mutations_preserve_atomicity_and_terminal_state(pool: PgPool) {
+        crate::db::run_migrations(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, email, username, password, role, full_name, phone_number)
+             VALUES ('mdr-operator', 'operator@example.test', 'operator', 'fixture',
+                     'superadmin', 'Fixture Operator', '0000000000')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token = utils::generate_access_token(
+            "mdr-operator",
+            "operator@example.test",
+            "superadmin",
+            true,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let state = State(Arc::new(pool.clone()));
+
+        let valid_row = json!({"sheetName": "Main", "rowNumber": 1});
+        let invalid_row = json!({"sheetName": "x".repeat(51), "rowNumber": 2});
+        assert!(matches!(
+            import_mdr(
+                state.clone(),
+                headers.clone(),
+                roster_import(json!([valid_row, invalid_row]))
+            )
+            .await,
+            Err(AppError::DatabaseError(_))
+        ));
+        let counts = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT COUNT(*) FROM mdr_import_batches),
+                        (SELECT COUNT(*) FROM mdr_staging_rows)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(counts().await, (0, 0));
+
+        sqlx::query(
+            "ALTER TABLE audit_logs ADD CONSTRAINT fictional_mdr_import_audit_block
+             CHECK (action_key <> 'mdr.batch.import')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            import_mdr(
+                state.clone(),
+                headers.clone(),
+                roster_import(json!([valid_row]))
+            )
+            .await,
+            Err(AppError::DatabaseError(_))
+        ));
+        assert_eq!(counts().await, (0, 0));
+        sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT fictional_mdr_import_audit_block")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let Json(imported) = import_mdr(
+            state.clone(),
+            headers.clone(),
+            roster_import(json!([valid_row])),
+        )
+        .await
+        .unwrap();
+        let batch_id = imported["batchId"].as_str().unwrap().to_string();
+        let row_id: String =
+            sqlx::query_scalar("SELECT id FROM mdr_staging_rows WHERE batch_id = $1")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (status, Json(blocked)) =
+            commit_batch(state.clone(), headers.clone(), Path(batch_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(blocked["reason"], "unresolved_rows");
+        assert_eq!(blocked["unresolved"]["errors"], 1);
+
+        sqlx::query(
+            "ALTER TABLE audit_logs ADD CONSTRAINT fictional_mdr_audit_block
+             CHECK (action_key NOT IN ('mdr.row.resolve', 'mdr.batch.reject'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_staging_row(
+                state.clone(),
+                headers.clone(),
+                Path(row_id.clone()),
+                ignore_roster_row()
+            )
+            .await,
+            Err(AppError::DatabaseError(_))
+        ));
+        assert!(matches!(
+            reject_batch(state.clone(), headers.clone(), Path(batch_id.clone())).await,
+            Err(AppError::DatabaseError(_))
+        ));
+        let read_state = || async {
+            sqlx::query_as::<_, (String, String, i32)>(
+                "SELECT b.status, r.match_status, b.error_rows
+                 FROM mdr_import_batches b JOIN mdr_staging_rows r ON r.batch_id = b.id
+                 WHERE b.id = $1",
+            )
+            .bind(&batch_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            read_state().await,
+            ("reviewing".to_string(), "error".to_string(), 1)
+        );
+        sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT fictional_mdr_audit_block")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (resolved, rejected) = tokio::join!(
+            resolve_staging_row(
+                state.clone(),
+                headers.clone(),
+                Path(row_id),
+                ignore_roster_row()
+            ),
+            reject_batch(state.clone(), headers.clone(), Path(batch_id.clone())),
+        );
+        assert!(rejected.is_ok());
+        let (batch_status, row_status, errors) = read_state().await;
+        assert_eq!(batch_status, "rejected");
+        match resolved {
+            Ok(_) => assert_eq!((row_status.as_str(), errors), ("ignored", 0)),
+            Err(AppError::BadRequest(_)) => assert_eq!((row_status.as_str(), errors), ("error", 1)),
+            Err(error) => panic!("Unexpected resolution result: {error}"),
+        }
+
+        let Json(imported) = import_mdr(
+            state.clone(),
+            headers.clone(),
+            roster_import(json!([valid_row])),
+        )
+        .await
+        .unwrap();
+        let batch_id = imported["batchId"].as_str().unwrap().to_string();
+        let row_id: String =
+            sqlx::query_scalar("SELECT id FROM mdr_staging_rows WHERE batch_id = $1")
+                .bind(&batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let Json(resolved) = resolve_staging_row(
+            state.clone(),
+            headers.clone(),
+            Path(row_id.clone()),
+            ignore_roster_row(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["status"], "resolved");
+        let (status, Json(committed)) =
+            commit_batch(state.clone(), headers.clone(), Path(batch_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(committed["status"], "committed");
+        assert!(matches!(
+            resolve_staging_row(state, headers, Path(row_id), ignore_roster_row()).await,
+            Err(AppError::BadRequest(_))
+        ));
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT action_key FROM audit_logs WHERE entity_id = $1
+             AND actor_user_id = 'mdr-operator' ORDER BY action_key",
+        )
+        .bind(&batch_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(events, ["mdr.batch.commit", "mdr.batch.import"]);
+    }
 }
 
 /// PATCH /api/mdr/staging/:id/resolve
@@ -686,30 +936,41 @@ pub async fn resolve_staging_row(
         ));
     }
 
-    let row_context = sqlx::query_as::<_, (String, String, Option<serde_json::Value>, Option<String>)>(
-        "SELECT batch_id, match_status, validation_errors, section FROM mdr_staging_rows WHERE id = $1",
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| AppError::DatabaseError(error.to_string()))?;
+    // Commit and rejection also lock the batch before changing its state.
+    let (batch_id, batch_status): (String, String) = sqlx::query_as(
+        "SELECT b.id, b.status FROM mdr_staging_rows r
+         JOIN mdr_import_batches b ON b.id = r.batch_id
+         WHERE r.id = $1 FOR UPDATE OF b",
     )
     .bind(&id)
-    .fetch_optional(pool.as_ref())
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+    .map_err(|e| AppError::DatabaseError(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Staging row not found".into()))?;
 
-    let Some((batch_id, previous_status, validation_errors, section)) = row_context else {
-        return Err(AppError::NotFound("Staging row not found".to_string()));
-    };
+    let (previous_status, validation_errors, section): (
+        String,
+        Option<serde_json::Value>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT match_status, validation_errors, section FROM mdr_staging_rows
+         WHERE id = $1 AND batch_id = $2 FOR UPDATE",
+    )
+    .bind(&id)
+    .bind(&batch_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::DatabaseError(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Staging row not found".into()))?;
     if section.as_deref() == Some(mdr_workbook_service::SECTION) {
         return Err(AppError::BadRequest(
             "Edit the Excel workbook and upload it again to revise resource changes.".into(),
         ));
     }
-
-    let batch_status =
-        sqlx::query_scalar::<_, String>("SELECT status FROM mdr_import_batches WHERE id = $1")
-            .bind(&batch_id)
-            .fetch_optional(pool.as_ref())
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("MDR batch not found".to_string()))?;
 
     if !matches!(batch_status.as_str(), "staging" | "reviewing") {
         return Err(AppError::BadRequest(
@@ -728,9 +989,9 @@ pub async fn resolve_staging_row(
             (None, None, None, validation_errors)
         } else {
             (
-                body.matched_guard_id.clone(),
-                body.matched_firearm_id.clone(),
-                body.matched_client_id.clone(),
+                body.matched_guard_id.as_deref(),
+                body.matched_firearm_id.as_deref(),
+                body.matched_client_id.as_deref(),
                 None,
             )
         };
@@ -739,23 +1000,23 @@ pub async fn resolve_staging_row(
         "UPDATE mdr_staging_rows SET match_status = $1, matched_guard_id = $2, matched_firearm_id = $3, matched_client_id = $4, validation_errors = $5 WHERE id = $6",
     )
     .bind(&body.match_status)
-    .bind(&matched_guard_id)
-    .bind(&matched_firearm_id)
-    .bind(&matched_client_id)
+    .bind(matched_guard_id)
+    .bind(matched_firearm_id)
+    .bind(matched_client_id)
     .bind(&next_errors)
     .bind(&id)
-    .execute(pool.as_ref())
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-    mdr_import_service::refresh_batch_statistics(pool.as_ref(), &batch_id).await?;
+    mdr_import_service::refresh_batch_statistics(&mut tx, &batch_id).await?;
 
     let actor_claims = utils::extract_bearer_token(&headers)
         .ok()
         .and_then(|token| utils::verify_token(&token).ok());
 
     insert_mdr_audit_event(
-        pool.as_ref(),
+        &mut *tx,
         actor_claims.as_ref().map(|claims| claims.sub.as_str()),
         "mdr.row.resolve",
         "mdr_staging_row",
@@ -771,7 +1032,10 @@ pub async fn resolve_staging_row(
             "matchedClientId": matched_client_id,
         }),
     )
-    .await;
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|error| AppError::DatabaseError(error.to_string()))?;
 
     Ok(Json(json!({ "status": "resolved" })))
 }
@@ -783,9 +1047,9 @@ pub async fn commit_batch(
     Path(id): Path<String>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
     let claims = utils::require_min_role(&headers, "superadmin")?;
-    let unresolved = mdr_import_service::unresolved_breakdown(pool.as_ref(), &id).await?;
-    if unresolved.total > 0 {
-        return Ok((
+    let outcome = mdr_import_service::commit_batch(pool.as_ref(), &id, &claims.sub).await?;
+    match outcome {
+        mdr_import_service::CommitOutcome::Blocked(unresolved) => Ok((
             StatusCode::CONFLICT,
             Json(json!({
                 "status": "blocked",
@@ -793,18 +1057,15 @@ pub async fn commit_batch(
                 "message": "Commit blocked: resolve all pending, ambiguous, and error rows first.",
                 "unresolved": unresolved
             })),
-        ));
+        )),
+        mdr_import_service::CommitOutcome::Committed(summary) => Ok((
+            StatusCode::OK,
+            Json(json!({
+                "status": "committed",
+                "summary": summary
+            })),
+        )),
     }
-
-    let summary = mdr_import_service::commit_batch(pool.as_ref(), &id, &claims.sub).await?;
-
-    Ok((
-        StatusCode::OK,
-        Json(json!({
-            "status": "committed",
-            "summary": summary
-        })),
-    ))
 }
 
 /// POST /api/mdr/batches/:id/reject
@@ -814,9 +1075,13 @@ pub async fn reject_batch(
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let claims = utils::require_min_role(&headers, "superadmin")?;
-    mdr_import_service::reject_batch(pool.as_ref(), &id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| AppError::DatabaseError(error.to_string()))?;
+    mdr_import_service::reject_batch(&mut tx, &id).await?;
     insert_mdr_audit_event(
-        pool.as_ref(),
+        &mut *tx,
         Some(&claims.sub),
         "mdr.batch.reject",
         "mdr_import_batch",
@@ -825,7 +1090,10 @@ pub async fn reject_batch(
         None,
         json!({}),
     )
-    .await;
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|error| AppError::DatabaseError(error.to_string()))?;
     Ok(Json(json!({ "status": "rejected" })))
 }
 

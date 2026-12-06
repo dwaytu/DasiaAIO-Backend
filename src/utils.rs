@@ -5,6 +5,8 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Deserialize, Clone, Copy)]
 pub struct PaginationQuery {
@@ -438,6 +440,27 @@ pub fn generate_confirmation_code() -> String {
     format!("{:06}", rng.gen_range(0..1000000))
 }
 
+async fn run_password_work<T: Send + 'static>(
+    work: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    static PASSWORD_WORK: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slots = PASSWORD_WORK.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+        Arc::new(Semaphore::new(available.clamp(1, 4)))
+    });
+    let permit = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::InternalServerError("Password worker unavailable".into()))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|error| AppError::InternalServerError(format!("Password worker failed: {error}")))?
+}
+
 pub async fn hash_password(password: &str) -> AppResult<String> {
     let hash_cost = std::env::var("BCRYPT_COST")
         .ok()
@@ -445,15 +468,22 @@ pub async fn hash_password(password: &str) -> AppResult<String> {
         .filter(|value| *value >= 10 && *value <= 14)
         .unwrap_or(12);
 
-    let hashed = bcrypt::hash(password, hash_cost)
-        .map_err(|e| AppError::InternalServerError(format!("Failed to hash password: {}", e)))?;
-    Ok(hashed)
+    let password = password.to_owned();
+    run_password_work(move || {
+        bcrypt::hash(password, hash_cost)
+            .map_err(|_| AppError::InternalServerError("Failed to hash password".into()))
+    })
+    .await
 }
 
 pub async fn verify_password(password: &str, hash: &str) -> AppResult<bool> {
-    let valid = bcrypt::verify(password, hash)
-        .map_err(|e| AppError::InternalServerError(format!("Failed to verify password: {}", e)))?;
-    Ok(valid)
+    let password = password.to_owned();
+    let hash = hash.to_owned();
+    run_password_work(move || {
+        bcrypt::verify(password, &hash)
+            .map_err(|_| AppError::InternalServerError("Failed to verify password".into()))
+    })
+    .await
 }
 
 pub fn hash_token(token: &str) -> String {
@@ -477,11 +507,24 @@ pub fn validate_email(email: &str) -> AppResult<()> {
 }
 
 pub fn validate_password_strength(password: &str) -> AppResult<()> {
+    const MAX_PASSWORD_BYTES: usize = 72;
+
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::ValidationError(format!(
+            "Password must be at most {MAX_PASSWORD_BYTES} bytes"
+        )));
+    }
+
     let min_len = std::env::var("PASSWORD_MIN_LENGTH")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value >= 8 && *value <= 128)
+        .filter(|value| (8..=128).contains(value))
         .unwrap_or(12);
+    if min_len > MAX_PASSWORD_BYTES {
+        return Err(AppError::InternalServerError(
+            "PASSWORD_MIN_LENGTH exceeds the bcrypt input limit".into(),
+        ));
+    }
 
     if password.len() < min_len {
         return Err(AppError::ValidationError(format!(
@@ -534,35 +577,49 @@ pub async fn send_confirmation_email(api_key: &str, to_email: &str, code: &str) 
         code
     );
 
-    let client = reqwest::Client::new();
+    send_auth_email(
+        api_key,
+        to_email,
+        "Davao Security - Email Verification Code",
+        html_body,
+    )
+    .await
+}
+
+pub(crate) async fn send_auth_email(
+    api_key: &str,
+    to_email: &str,
+    subject: &str,
+    html_body: String,
+) -> AppResult<()> {
+    static CLIENT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| AppError::InternalServerError("Email client unavailable".into()))?;
     let response = client
         .post("https://api.resend.com/emails")
         .header("Authorization", format!("Bearer {}", api_key))
         .json(&serde_json::json!({
             "from": "Sentinel DASIA <noreply@dasiasentinel.xyz>",
             "to": [to_email],
-            "subject": "Davao Security - Email Verification Code",
+            "subject": subject,
             "html": html_body
         }))
         .send()
         .await
-        .map_err(|e| AppError::InternalServerError(format!("Failed to reach email API: {}", e)))?;
+        .map_err(|_| AppError::InternalServerError("Email provider request failed".into()))?;
 
     if response.status().is_success() {
-        tracing::info!("Verification email sent successfully to {}", to_email);
         Ok(())
     } else {
-        let status = response.status();
-        let error_text = response.text().await.unwrap_or_default();
-        tracing::error!(
-            "Failed to send verification email to {}: {} {}",
-            to_email,
-            status,
-            error_text
-        );
         Err(AppError::InternalServerError(format!(
-            "Email API error {}: {}",
-            status, error_text
+            "Email provider returned {}",
+            response.status()
         )))
     }
 }

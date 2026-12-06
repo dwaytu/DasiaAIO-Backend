@@ -10,6 +10,33 @@ use crate::{
 
 type Time = DateTime<Utc>;
 
+pub(crate) const STAFFED_SHIFT_STATUSES: &[&str] = &["scheduled", "in_progress", "active"];
+
+pub(crate) async fn guard_has_shift_conflict(
+    tx: &mut Transaction<'_, Postgres>,
+    guard_id: &str,
+    starts_at: Time,
+    ends_at: Time,
+    exclude_shift_id: Option<&str>,
+) -> AppResult<bool> {
+    sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM shifts
+               WHERE guard_id = $1 AND ($4::text IS NULL OR id <> $4)
+                 AND status = ANY($5::text[])
+                 AND start_time < $3 AND end_time > $2
+           )"#,
+    )
+    .bind(guard_id)
+    .bind(starts_at)
+    .bind(ends_at)
+    .bind(exclude_shift_id)
+    .bind(STAFFED_SHIFT_STATUSES)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| AppError::DatabaseError(format!("Failed to evaluate shift conflict: {error}")))
+}
+
 fn database_error(error: sqlx::Error) -> AppError {
     AppError::DatabaseError(format!("Shift relief: {error}"))
 }
@@ -467,7 +494,7 @@ async fn available_candidates(
              AND NOT EXISTS (
                  SELECT 1 FROM shifts s
                  WHERE s.guard_id = u.id AND ($3::text IS NULL OR s.id <> $3)
-                   AND s.status IN ('scheduled', 'in_progress', 'active')
+                   AND s.status = ANY($6::text[])
                    AND s.start_time < $5 AND s.end_time > $4
              )
            ORDER BY LOWER(COALESCE(NULLIF(u.full_name, ''), u.username)), u.id"#,
@@ -477,6 +504,7 @@ async fn available_candidates(
     .bind(exclude_shift_id)
     .bind(starts_at)
     .bind(ends_at)
+    .bind(STAFFED_SHIFT_STATUSES)
     .fetch_all(tx)
     .await
     .map_err(database_error)

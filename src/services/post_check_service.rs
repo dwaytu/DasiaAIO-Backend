@@ -117,11 +117,13 @@ pub(crate) async fn lock_post_checks(
     Ok(())
 }
 
-pub async fn run_post_check_loop(pool: Arc<PgPool>) {
+pub async fn run_post_check_loop(
+    pool: Arc<PgPool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut interval = tokio::time::interval(StdDuration::from_secs(POLL_INTERVAL));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        interval.tick().await;
+    while crate::shutdown::wait_for_tick(&mut shutdown, interval.tick()).await {
         if let Err(error) = evaluate_post_checks(&pool).await {
             tracing::error!(%error, "Post check evaluation failed");
         }

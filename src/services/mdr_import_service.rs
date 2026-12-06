@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
 
 use crate::{
@@ -27,6 +27,11 @@ pub struct UnresolvedBreakdown {
     pub pending: i64,
     pub ambiguous: i64,
     pub errors: i64,
+}
+
+pub enum CommitOutcome {
+    Blocked(UnresolvedBreakdown),
+    Committed(CommitSummary),
 }
 
 #[derive(Debug)]
@@ -205,7 +210,10 @@ fn validate_staging_row(
     issues
 }
 
-async fn recompute_batch_counters(pool: &PgPool, batch_id: &str) -> AppResult<BatchCounters> {
+async fn recompute_batch_counters(
+    connection: &mut PgConnection,
+    batch_id: &str,
+) -> AppResult<BatchCounters> {
     let counters: (i32, i32, i32, i32, i32) = sqlx::query_as(
         r#"
         SELECT
@@ -219,7 +227,7 @@ async fn recompute_batch_counters(pool: &PgPool, batch_id: &str) -> AppResult<Ba
         "#,
     )
     .bind(batch_id)
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to compute batch counters: {}", e)))?;
 
@@ -232,10 +240,16 @@ async fn recompute_batch_counters(pool: &PgPool, batch_id: &str) -> AppResult<Ba
     })
 }
 
-pub async fn refresh_batch_statistics(pool: &PgPool, batch_id: &str) -> AppResult<()> {
-    let counters = recompute_batch_counters(pool, batch_id).await?;
+pub async fn refresh_batch_statistics(
+    connection: &mut PgConnection,
+    batch_id: &str,
+) -> AppResult<()> {
+    let counters = recompute_batch_counters(connection, batch_id).await?;
     sqlx::query(
-        "UPDATE mdr_import_batches SET total_rows = $1, matched_rows = $2, new_rows = $3, ambiguous_rows = $4, error_rows = $5, status = 'reviewing' WHERE id = $6",
+        "UPDATE mdr_import_batches
+         SET total_rows = $1, matched_rows = $2, new_rows = $3, ambiguous_rows = $4,
+             error_rows = $5, status = 'reviewing'
+         WHERE id = $6 AND status IN ('staging', 'reviewing')",
     )
     .bind(counters.total)
     .bind(counters.matched)
@@ -243,14 +257,17 @@ pub async fn refresh_batch_statistics(pool: &PgPool, batch_id: &str) -> AppResul
     .bind(counters.ambiguous)
     .bind(counters.errors)
     .bind(batch_id)
-    .execute(pool)
+    .execute(connection)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to refresh batch stats: {}", e)))?;
 
     Ok(())
 }
 
-pub async fn unresolved_breakdown(pool: &PgPool, batch_id: &str) -> AppResult<UnresolvedBreakdown> {
+async fn unresolved_breakdown(
+    connection: &mut PgConnection,
+    batch_id: &str,
+) -> AppResult<UnresolvedBreakdown> {
     let counts: (i64, i64, i64) = sqlx::query_as(
         r#"
         SELECT
@@ -262,7 +279,7 @@ pub async fn unresolved_breakdown(pool: &PgPool, batch_id: &str) -> AppResult<Un
         "#,
     )
     .bind(batch_id)
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await
     .map_err(|e| {
         AppError::DatabaseError(format!("Failed to compute unresolved MDR counts: {}", e))
@@ -287,12 +304,15 @@ pub async fn unresolved_breakdown(pool: &PgPool, batch_id: &str) -> AppResult<Un
 /// - Match firearm by serial_number -> firearms.serial_number
 /// - Match client by UPPER(client_name) -> UPPER(clients.name)
 /// Sets match_status and matched_*_id fields on each staging row.
-pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<MatchSummary> {
+pub async fn match_staging_rows(
+    connection: &mut PgConnection,
+    batch_id: &str,
+) -> AppResult<MatchSummary> {
     let rows = sqlx::query_as::<_, crate::models::MdrStagingRow>(
         "SELECT * FROM mdr_staging_rows WHERE batch_id = $1",
     )
     .bind(batch_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to fetch staging rows: {}", e)))?;
 
@@ -300,7 +320,8 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
     let mut new_rows = 0i32;
     let mut ambiguous = 0i32;
     let mut errors = 0i32;
-    let total = rows.len() as i32;
+    let total = i32::try_from(rows.len())
+        .map_err(|_| AppError::BadRequest("MDR import has too many rows".into()))?;
 
     let mut license_counts: HashMap<String, i32> = HashMap::new();
     let mut serial_counts: HashMap<String, i32> = HashMap::new();
@@ -352,7 +373,7 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
             )
             .bind(json!(["Armored vehicle rows are ignored. Add vehicles manually in Resource Management."]))
             .bind(&row.id)
-            .execute(pool)
+            .execute(&mut *connection)
             .await
             .map_err(|e| AppError::DatabaseError(format!("Failed to ignore armored MDR row: {}", e)))?;
             continue;
@@ -383,7 +404,7 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
                     "SELECT id FROM users WHERE LOWER(BTRIM(COALESCE(role, ''))) = 'guard' AND regexp_replace(UPPER(BTRIM(COALESCE(license_number, ''))), '[^A-Z0-9]', '', 'g') = $1",
                 )
                 .bind(license_key)
-                .fetch_all(pool)
+                .fetch_all(&mut *connection)
                 .await
                 .map_err(|e| AppError::DatabaseError(e.to_string()))?,
                 None => Vec::new(),
@@ -405,7 +426,7 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
                             "SELECT id FROM users WHERE LOWER(BTRIM(COALESCE(role, ''))) = 'guard' AND regexp_replace(UPPER(BTRIM(COALESCE(full_name, ''))), '[^[:alnum:]]', '', 'g') = $1",
                         )
                         .bind(name_key)
-                        .fetch_all(pool)
+                        .fetch_all(&mut *connection)
                         .await
                         .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
@@ -430,7 +451,7 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
                         "SELECT id FROM firearms WHERE regexp_replace(UPPER(BTRIM(COALESCE(serial_number, ''))), '[^A-Z0-9]', '', 'g') = $1",
                     )
                     .bind(serial_key)
-                    .fetch_all(pool)
+                    .fetch_all(&mut *connection)
                     .await
                     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
@@ -447,7 +468,7 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
                         "SELECT id FROM clients WHERE UPPER(regexp_replace(BTRIM(name), '\\s+', ' ', 'g')) = UPPER(regexp_replace(BTRIM($1), '\\s+', ' ', 'g'))",
                     )
                     .bind(client_name.trim())
-                    .fetch_all(pool)
+                    .fetch_all(&mut *connection)
                     .await
                     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
@@ -490,12 +511,12 @@ pub async fn match_staging_rows(pool: &PgPool, batch_id: &str) -> AppResult<Matc
         .bind(&client_id)
         .bind(&validation_errors)
         .bind(&row.id)
-        .execute(pool)
+        .execute(&mut *connection)
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to update staging row: {}", e)))?;
     }
 
-    refresh_batch_statistics(pool, batch_id).await?;
+    refresh_batch_statistics(connection, batch_id).await?;
 
     Ok(MatchSummary {
         total,
@@ -511,7 +532,7 @@ pub async fn commit_batch(
     pool: &PgPool,
     batch_id: &str,
     committed_by: &str,
-) -> AppResult<CommitSummary> {
+) -> AppResult<CommitOutcome> {
     let mut tx = pool
         .begin()
         .await
@@ -522,6 +543,12 @@ pub async fn commit_batch(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+
+    // Check unresolved rows under the same batch lock used by resolution.
+    let unresolved = unresolved_breakdown(&mut tx, batch_id).await?;
+    if unresolved.total > 0 {
+        return Ok(CommitOutcome::Blocked(unresolved));
+    }
 
     match batch_status.as_deref() {
         Some("staging") | Some("reviewing") => {}
@@ -541,25 +568,6 @@ pub async fn commit_batch(
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
-
-    let pending = rows
-        .iter()
-        .filter(|row| row.match_status == "pending")
-        .count();
-    let ambiguous = rows
-        .iter()
-        .filter(|row| row.match_status == "ambiguous")
-        .count();
-    let errors = rows
-        .iter()
-        .filter(|row| row.match_status == "error")
-        .count();
-    let unresolved = pending + ambiguous + errors;
-    if unresolved > 0 {
-        return Err(AppError::BadRequest(format!(
-            "Commit blocked: {unresolved} unresolved rows remain (pending: {pending}, ambiguous: {ambiguous}, error: {errors}). Resolve all unresolved rows first."
-        )));
-    }
 
     let mut summary = CommitSummary {
         clients_created: 0,
@@ -1295,16 +1303,16 @@ pub async fn commit_batch(
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to commit transaction: {}", e)))?;
 
-    Ok(summary)
+    Ok(CommitOutcome::Committed(summary))
 }
 
 /// Reject a batch, setting status to 'rejected'.
-pub async fn reject_batch(pool: &PgPool, batch_id: &str) -> AppResult<()> {
+pub async fn reject_batch(connection: &mut PgConnection, batch_id: &str) -> AppResult<()> {
     let result = sqlx::query(
         "UPDATE mdr_import_batches SET status = 'rejected' WHERE id = $1 AND status IN ('staging', 'reviewing')",
     )
     .bind(batch_id)
-    .execute(pool)
+    .execute(connection)
     .await
     .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 

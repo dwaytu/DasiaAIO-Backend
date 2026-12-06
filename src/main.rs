@@ -2,38 +2,23 @@ mod config;
 mod db;
 mod error;
 mod handlers;
+mod location;
 mod middleware;
 mod models;
 mod routes;
 mod services;
+mod shutdown;
 mod utils;
+mod workers;
 
 use axum::{
     extract::DefaultBodyLimit,
-    http::{header, HeaderValue, Method},
     middleware as axum_middleware,
     routing::{delete, get, patch, post, put},
     Router,
 };
-use std::sync::Arc;
-use tower_http::cors::{AllowOrigin, CorsLayer};
+use std::{future::IntoFuture, sync::Arc, time::Duration};
 use tower_http::trace::TraceLayer;
-
-fn native_wrapper_origins() -> [HeaderValue; 4] {
-    [
-        HeaderValue::from_static("capacitor://localhost"),
-        HeaderValue::from_static("tauri://localhost"),
-        HeaderValue::from_static("http://localhost"),
-        HeaderValue::from_static("https://localhost"),
-    ]
-}
-
-fn local_dev_web_origins() -> [HeaderValue; 2] {
-    [
-        HeaderValue::from_static("http://localhost:5173"),
-        HeaderValue::from_static("http://127.0.0.1:5173"),
-    ]
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load environment variables
     dotenv::dotenv().ok();
     let config = config::Config::from_env()?;
-    let is_production = matches!(config.app_env.as_str(), "production" | "prod");
+    let cors_layer = middleware::cors::from_env(&config.app_env)?;
 
     // Initialize database pool
     let db_pool = db::init_db_pool(
@@ -62,166 +47,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     handlers::health::mark_started();
 
     let db = Arc::new(db_pool);
+    let app = build_router(db.clone(), cors_layer);
+
+    let listener =
+        tokio::net::TcpListener::bind(format!("{}:{}", config.server_host, config.server_port))
+            .await?;
+
+    tracing::info!(
+        "✓ Server running on http://{}:{}",
+        config.server_host,
+        config.server_port
+    );
+
+    let (stop, mut server_shutdown) = tokio::sync::watch::channel(false);
+    let mut workers = workers::start(&db, &server_shutdown);
+    let mut server = std::pin::pin!(axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = server_shutdown.changed().await;
+        })
+        .into_future());
+
+    let server_result = tokio::select! {
+        result = &mut server => Some(result),
+        () = shutdown::signal() => None,
+    };
+    handlers::health::mark_shutting_down();
+    stop.send_replace(true);
+    tracing::info!("Draining HTTP connections and background workers");
+
+    let drain_server = async {
+        match server_result {
+            Some(result) => result,
+            None => server.await,
+        }
+    };
+    let drain = async { tokio::join!(drain_server, workers::drain(&mut workers)).0 };
+    match tokio::time::timeout(Duration::from_secs(10), drain).await {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!("Shutdown drain deadline exceeded");
+            workers.abort_all();
+        }
+    }
+
+    Ok(())
+}
+
+fn build_router(db: Arc<sqlx::PgPool>, cors_layer: tower_http::cors::CorsLayer) -> Router {
     let auth_rate_limiter = Arc::new(middleware::rate_limit::RateLimiter::from_env());
     let api_rate_limiter = Arc::new(middleware::rate_limit::RateLimiter::api_from_env());
     let expensive_rate_limiter =
         Arc::new(middleware::rate_limit::RateLimiter::expensive_from_env());
-
-    // CORS configuration with explicit allow-lists and safe localhost fallback.
-    // Prefer CORS_ORIGINS=origin1,origin2 in production.
-    let parsed_cors_origins: Vec<HeaderValue> = std::env::var("CORS_ORIGINS")
-        .ok()
-        .map(|origins| {
-            origins
-                .split(',')
-                .filter_map(|value| {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
-                        return None;
-                    }
-                    match trimmed.parse::<HeaderValue>() {
-                        Ok(origin) => Some(origin),
-                        Err(_) => {
-                            tracing::warn!(origin = %trimmed, "Skipping invalid CORS origin");
-                            None
-                        }
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let cors_layer = if !parsed_cors_origins.is_empty() {
-        let configured_origin_count = parsed_cors_origins.len();
-        let mut effective_origins = parsed_cors_origins;
-        if !is_production {
-            effective_origins.extend(local_dev_web_origins());
-        }
-        effective_origins.extend(native_wrapper_origins());
-        tracing::info!(
-            count = configured_origin_count,
-            "CORS restricted to configured origin list"
-        );
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::list(effective_origins))
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-                Method::OPTIONS,
-            ])
-            .allow_headers([
-                header::AUTHORIZATION,
-                header::CONTENT_TYPE,
-                header::ACCEPT,
-                header::ORIGIN,
-                header::UPGRADE,
-                header::CONNECTION,
-                header::SEC_WEBSOCKET_PROTOCOL,
-            ])
-            .max_age(std::time::Duration::from_secs(3600))
-    } else if let Ok(origin) = std::env::var("CORS_ORIGIN") {
-        tracing::info!("CORS restricted to origin: {}", origin);
-        match origin.parse::<HeaderValue>() {
-            Ok(origin_header) => {
-                let mut effective_origins = vec![origin_header];
-                if !is_production {
-                    effective_origins.extend(local_dev_web_origins());
-                }
-                effective_origins.extend(native_wrapper_origins());
-
-                CorsLayer::new()
-                    .allow_origin(AllowOrigin::list(effective_origins))
-                    .allow_methods([
-                        Method::GET,
-                        Method::POST,
-                        Method::PUT,
-                        Method::PATCH,
-                        Method::DELETE,
-                        Method::OPTIONS,
-                    ])
-                    .allow_headers([
-                        header::AUTHORIZATION,
-                        header::CONTENT_TYPE,
-                        header::ACCEPT,
-                        header::ORIGIN,
-                        header::UPGRADE,
-                        header::CONNECTION,
-                        header::SEC_WEBSOCKET_PROTOCOL,
-                    ])
-                    .max_age(std::time::Duration::from_secs(3600))
-            }
-            Err(_) => {
-                tracing::warn!("Invalid CORS_ORIGIN value. Falling back to localhost allow-list.");
-                CorsLayer::new()
-                    .allow_origin(AllowOrigin::list([
-                        HeaderValue::from_static("http://localhost:5173"),
-                        HeaderValue::from_static("http://127.0.0.1:5173"),
-                        HeaderValue::from_static("http://localhost:4173"),
-                        HeaderValue::from_static("http://127.0.0.1:4173"),
-                        HeaderValue::from_static("http://localhost:3000"),
-                        HeaderValue::from_static("http://127.0.0.1:3000"),
-                        HeaderValue::from_static("http://localhost"),
-                        HeaderValue::from_static("https://localhost"),
-                        HeaderValue::from_static("capacitor://localhost"),
-                        HeaderValue::from_static("tauri://localhost"),
-                    ]))
-                    .allow_methods([
-                        Method::GET,
-                        Method::POST,
-                        Method::PUT,
-                        Method::PATCH,
-                        Method::DELETE,
-                        Method::OPTIONS,
-                    ])
-                    .allow_headers([
-                        header::AUTHORIZATION,
-                        header::CONTENT_TYPE,
-                        header::ACCEPT,
-                        header::ORIGIN,
-                        header::UPGRADE,
-                        header::CONNECTION,
-                        header::SEC_WEBSOCKET_PROTOCOL,
-                    ])
-                    .max_age(std::time::Duration::from_secs(3600))
-            }
-        }
-    } else {
-        tracing::warn!("CORS_ORIGINS/CORS_ORIGIN not set. Allowing localhost origins only.");
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::list([
-                HeaderValue::from_static("http://localhost:5173"),
-                HeaderValue::from_static("http://127.0.0.1:5173"),
-                HeaderValue::from_static("http://localhost:4173"),
-                HeaderValue::from_static("http://127.0.0.1:4173"),
-                HeaderValue::from_static("http://localhost:3000"),
-                HeaderValue::from_static("http://127.0.0.1:3000"),
-                HeaderValue::from_static("http://localhost"),
-                HeaderValue::from_static("https://localhost"),
-                HeaderValue::from_static("capacitor://localhost"),
-                HeaderValue::from_static("tauri://localhost"),
-            ]))
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-                Method::OPTIONS,
-            ])
-            .allow_headers([
-                header::AUTHORIZATION,
-                header::CONTENT_TYPE,
-                header::ACCEPT,
-                header::ORIGIN,
-                header::UPGRADE,
-                header::CONNECTION,
-                header::SEC_WEBSOCKET_PROTOCOL,
-            ])
-            .max_age(std::time::Duration::from_secs(3600))
-    };
 
     // Build router
     let bootstrap_routes = Router::new()
@@ -348,12 +224,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )),
         )
         .route("/api/health", get(handlers::health::health_check))
-        .route("/api/health/system", get(handlers::health::system_health))
+        .route("/api/health/system", get(handlers::health::health_check))
+        .route("/api/health/ready", get(handlers::health::readiness))
         .route("/api/system/version", get(handlers::system::system_version))
         // The WebSocket verifies its access token from the negotiated request protocol.
         .route("/api/tracking/ws", get(handlers::tracking::tracking_ws));
 
-    let app = Router::new()
+    Router::new()
         .route(
             "/api/legal/consent",
             post(handlers::legal::record_consent_acceptance).route_layer(axum_middleware::from_fn(
@@ -399,6 +276,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/api/user/:id/profile-photo",
             put(handlers::users::update_profile_photo)
+                .layer(DefaultBodyLimit::max(
+                    handlers::users::PROFILE_PHOTO_BODY_LIMIT,
+                ))
                 .route_layer(axum_middleware::from_fn(
                     middleware::authz::require_authenticated,
                 ))
@@ -545,6 +425,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/api/users/:id/profile-photo",
             put(handlers::users::update_profile_photo)
+                .layer(DefaultBodyLimit::max(
+                    handlers::users::PROFILE_PHOTO_BODY_LIMIT,
+                ))
                 .route_layer(axum_middleware::from_fn(
                     middleware::authz::require_authenticated,
                 ))
@@ -612,9 +495,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/api/firearms/:id/custody-review/approve",
-            post(handlers::firearms::approve_custody_review).route_layer(
-                axum_middleware::from_fn(middleware::authz::require_firearm_management),
-            ),
+            post(handlers::firearms::approve_custody_review).route_layer(axum_middleware::from_fn(
+                middleware::authz::require_firearm_management,
+            )),
         )
         .route(
             "/api/firearms/compliance-report",
@@ -1315,9 +1198,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/api/merit/history/:guard_id",
-            get(handlers::merit::get_guard_performance_history).route_layer(axum_middleware::from_fn(
-                middleware::authz::require_merit_view,
-            )),
+            get(handlers::merit::get_guard_performance_history).route_layer(
+                axum_middleware::from_fn(middleware::authz::require_merit_view),
+            ),
         )
         .route(
             "/api/merit/overtime-candidates",
@@ -2086,50 +1969,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Keep CORS as the outermost global layer so preflight and middleware errors
         // still include CORS headers for browser clients.
         .layer(cors_layer)
-        .with_state(db.clone());
-
-    // Spawn geofence proactive-alert background task.
-    let geofence_pool = db.clone();
-    tokio::spawn(async move {
-        services::geofence_alert_service::run_geofence_alert_loop(geofence_pool).await;
-    });
-
-    // Spawn the scheduled attendance alert background task.
-    let shift_alert_pool = db.clone();
-    tokio::spawn(async move {
-        services::shift_alert_service::run_shift_alert_loop(shift_alert_pool).await;
-    });
-
-    let post_check_pool = db.clone();
-    tokio::spawn(async move {
-        services::post_check_service::run_post_check_loop(post_check_pool).await;
-    });
-
-    // Deliver persisted notifications through configured external channels.
-    // The worker is deliberately best-effort and never runs inside request transactions.
-    let notification_delivery_pool = db.clone();
-    tokio::spawn(async move {
-        services::notification_delivery::run_notification_delivery_loop(notification_delivery_pool)
-            .await;
-    });
-
-    let tracking_consent_pool = db.clone();
-    tokio::spawn(async move {
-        services::tracking_consent_audit::run_tracking_consent_audit_loop(&tracking_consent_pool)
-            .await;
-    });
-
-    let listener =
-        tokio::net::TcpListener::bind(format!("{}:{}", config.server_host, config.server_port))
-            .await?;
-
-    tracing::info!(
-        "✓ Server running on http://{}:{}",
-        config.server_host,
-        config.server_port
-    );
-
-    axum::serve(listener, app).await?;
-
-    Ok(())
+        .with_state(db)
 }

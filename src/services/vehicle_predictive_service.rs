@@ -27,13 +27,8 @@ struct VehicleMetricsRow {
     mileage: Option<i32>,
     created_at: DateTime<Utc>,
     last_maintenance_date: Option<DateTime<Utc>>,
-    maintenance_history_count: Option<i64>,
-    distance_since_service_km: Option<f64>,
-}
-
-#[derive(Debug, FromRow)]
-struct VehicleIdRow {
-    id: String,
+    maintenance_history_count: i64,
+    distance_since_service_km: f64,
 }
 
 fn derive_risk_level(score: f64) -> &'static str {
@@ -54,39 +49,38 @@ fn derive_recommended_action(level: &str) -> &'static str {
     }
 }
 
-async fn load_vehicle_metrics(pool: &PgPool, vehicle_id: &str) -> AppResult<VehicleMetricsRow> {
-    let metrics = sqlx::query_as::<_, VehicleMetricsRow>(
+async fn load_fleet_metrics(pool: &PgPool) -> AppResult<Vec<VehicleMetricsRow>> {
+    sqlx::query_as::<_, VehicleMetricsRow>(
         r#"
+        WITH completed_maintenance AS (
+            SELECT car_id, COUNT(*) AS record_count
+            FROM car_maintenance
+            WHERE status = 'completed'
+            GROUP BY car_id
+        ), trip_distances AS (
+            SELECT t.car_id, SUM(t.distance_km)::FLOAT8 AS distance_km
+            FROM trips t
+            JOIN armored_cars car ON car.id = t.car_id
+            WHERE t.end_time >= COALESCE(car.last_maintenance_date, car.created_at)
+            GROUP BY t.car_id
+        )
         SELECT
             ac.id,
             ac.license_plate,
             ac.mileage,
             ac.created_at,
             ac.last_maintenance_date,
-            (
-                SELECT COUNT(*)::BIGINT
-                FROM car_maintenance cm
-                WHERE cm.car_id = ac.id
-                  AND cm.status = 'completed'
-            ) AS maintenance_history_count,
-            (
-                SELECT COALESCE(SUM(t.distance_km)::FLOAT8, 0)
-                FROM trips t
-                WHERE t.car_id = ac.id
-                  AND t.end_time IS NOT NULL
-                  AND t.end_time >= COALESCE(ac.last_maintenance_date, ac.created_at)
-            ) AS distance_since_service_km
+            COALESCE(cm.record_count, 0) AS maintenance_history_count,
+            COALESCE(td.distance_km, 0) AS distance_since_service_km
         FROM armored_cars ac
-        WHERE ac.id = $1
+        LEFT JOIN completed_maintenance cm ON cm.car_id = ac.id
+        LEFT JOIN trip_distances td ON td.car_id = ac.id
+        ORDER BY ac.created_at DESC
         "#,
     )
-    .bind(vehicle_id)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to load vehicle metrics: {}", e)))?
-    .ok_or_else(|| AppError::NotFound("Vehicle not found".to_string()))?;
-
-    Ok(metrics)
+    .map_err(|error| AppError::DatabaseError(format!("Failed to load fleet metrics: {error}")))
 }
 
 async fn persist_vehicle_prediction(
@@ -164,16 +158,14 @@ async fn persist_vehicle_prediction(
     Ok(())
 }
 
-pub async fn predict_vehicle_risk(
-    pool: &PgPool,
-    vehicle_id: &str,
-) -> AppResult<VehicleMaintenanceRiskResult> {
-    let metrics = load_vehicle_metrics(pool, vehicle_id).await?;
-
+fn calculate_vehicle_risk(
+    metrics: VehicleMetricsRow,
+    calculated_at: DateTime<Utc>,
+) -> VehicleMaintenanceRiskResult {
     let reference_date = metrics.last_maintenance_date.unwrap_or(metrics.created_at);
-    let days_since_service = (Utc::now() - reference_date).num_days().max(0);
+    let days_since_service = (calculated_at - reference_date).num_days().max(0);
 
-    let mileage_from_trips = metrics.distance_since_service_km.unwrap_or(0.0).max(0.0);
+    let mileage_from_trips = metrics.distance_since_service_km.max(0.0);
     let fallback_mileage = f64::from(metrics.mileage.unwrap_or(0).max(0));
     let mileage_since_service = if mileage_from_trips > 0.0 {
         mileage_from_trips
@@ -188,46 +180,28 @@ pub async fn predict_vehicle_risk(
     let risk_level = derive_risk_level(risk_score).to_string();
     let recommended_action = derive_recommended_action(&risk_level).to_string();
 
-    let prediction = VehicleMaintenanceRiskResult {
+    VehicleMaintenanceRiskResult {
         vehicle_id: metrics.id,
         license_plate: metrics.license_plate,
         risk_score: (risk_score * 1000.0).round() / 1000.0,
         risk_level,
         mileage_since_service: (mileage_since_service * 100.0).round() / 100.0,
         days_since_service,
-        maintenance_history_count: metrics.maintenance_history_count.unwrap_or(0),
+        maintenance_history_count: metrics.maintenance_history_count,
         recommended_action,
         formula: "MaintenanceRisk = (mileage_since_service * 0.5) + (days_since_service * 0.5) [normalized by 10,000 mileage and 180 days]".to_string(),
-        calculated_at: Utc::now(),
-    };
-
-    persist_vehicle_prediction(pool, &prediction).await?;
-
-    Ok(prediction)
+        calculated_at,
+    }
 }
 
 pub async fn predict_fleet_vehicle_risk(
     pool: &PgPool,
 ) -> AppResult<Vec<VehicleMaintenanceRiskResult>> {
-    let vehicle_ids = sqlx::query_as::<_, VehicleIdRow>(
-        r#"
-        SELECT id
-        FROM armored_cars
-        ORDER BY created_at DESC
-        "#,
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| {
-        AppError::DatabaseError(format!(
-            "Failed to list vehicles for maintenance prediction: {}",
-            e
-        ))
-    })?;
-
-    let mut predictions = Vec::new();
-    for row in vehicle_ids {
-        let prediction = predict_vehicle_risk(pool, &row.id).await?;
+    let metrics = load_fleet_metrics(pool).await?;
+    let mut predictions = Vec::with_capacity(metrics.len());
+    for row in metrics {
+        let prediction = calculate_vehicle_risk(row, Utc::now());
+        persist_vehicle_prediction(pool, &prediction).await?;
         predictions.push(prediction);
     }
 
@@ -239,4 +213,98 @@ pub async fn predict_fleet_vehicle_risk(
     });
 
     Ok(predictions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calculate_vehicle_risk, predict_fleet_vehicle_risk, VehicleMetricsRow};
+    use chrono::{Duration, TimeZone, Utc};
+    use sqlx::PgPool;
+
+    #[test]
+    fn vehicle_risk_keeps_fallback_mileage_and_fixed_clock_formula() {
+        let now = Utc.with_ymd_and_hms(2030, 4, 1, 0, 0, 0).unwrap();
+        let prediction = calculate_vehicle_risk(
+            VehicleMetricsRow {
+                id: "fixture-car".to_string(),
+                license_plate: "FIXTURE".to_string(),
+                mileage: Some(2_000),
+                created_at: now - Duration::days(90),
+                last_maintenance_date: None,
+                maintenance_history_count: 0,
+                distance_since_service_km: 0.0,
+            },
+            now,
+        );
+        assert_eq!(prediction.calculated_at, now);
+        assert_eq!(prediction.days_since_service, 90);
+        assert!((prediction.mileage_since_service - 2_000.0).abs() < f64::EPSILON);
+        assert!((prediction.risk_score - 0.35).abs() < f64::EPSILON);
+        assert_eq!(prediction.risk_level, "MEDIUM");
+        assert_eq!(
+            prediction.recommended_action,
+            "Schedule preventive maintenance within 14 days and monitor daily mileage."
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated PostgreSQL instance"]
+    async fn vehicle_risk_fleet_batch_preserves_aggregates_and_history(pool: PgPool) {
+        crate::db::run_migrations(&pool).await.unwrap();
+        assert!(predict_fleet_vehicle_risk(&pool).await.unwrap().is_empty());
+
+        sqlx::raw_sql(
+            r#"INSERT INTO users (id, email, username, password, role, full_name, phone_number)
+               VALUES ('fixture-driver', 'driver@example.test', 'driver', 'fixture',
+                       'guard', 'Fixture Driver', '0000000000');
+               INSERT INTO armored_cars
+                   (id, license_plate, vin, model, manufacturer, capacity_kg, mileage, last_maintenance_date)
+               VALUES ('with-trips', 'FIXTURE-A', 'VIN-A', 'Test', 'Fixture', 100, 9000,
+                       CURRENT_TIMESTAMP - INTERVAL '90 days 12 hours'),
+                      ('fallback', 'FIXTURE-B', 'VIN-B', 'Test', 'Fixture', 100, 1000, NULL);
+               INSERT INTO car_maintenance (id, car_id, maintenance_type, description, status)
+               VALUES ('service-record', 'with-trips', 'fixture', 'Fixture', 'completed'),
+                      ('planned-record', 'with-trips', 'fixture', 'Fixture', 'scheduled');
+               INSERT INTO trips (id, car_id, driver_id, start_time, end_time, distance_km)
+               SELECT input.id, car.id, 'fixture-driver', car.last_maintenance_date - INTERVAL '1 day',
+                      car.last_maintenance_date + input.elapsed, input.distance
+                 FROM armored_cars car
+                 CROSS JOIN (VALUES ('recent', INTERVAL '1 day', 1999.51),
+                                    ('boundary', INTERVAL '0 days', 0.49),
+                                    ('earlier', INTERVAL '-1 day', 50.00),
+                                    ('open', NULL, 100.00)) AS input(id, elapsed, distance)
+                WHERE car.id = 'with-trips';"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let predictions = predict_fleet_vehicle_risk(&pool).await.unwrap();
+        assert_eq!(predictions.len(), 2);
+        let (with_trips, fallback) = (&predictions[0], &predictions[1]);
+        assert_eq!(with_trips.vehicle_id, "with-trips");
+        assert_eq!(with_trips.maintenance_history_count, 1);
+        assert_eq!(with_trips.days_since_service, 90);
+        assert!((with_trips.mileage_since_service - 2_000.0).abs() < f64::EPSILON);
+        assert!((with_trips.risk_score - 0.35).abs() < f64::EPSILON);
+        assert_eq!(fallback.vehicle_id, "fallback");
+        assert_eq!(fallback.maintenance_history_count, 0);
+        assert!((fallback.mileage_since_service - 1_000.0).abs() < f64::EPSILON);
+
+        predict_fleet_vehicle_risk(&pool).await.unwrap();
+        let history: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT car_id, risk_level, COUNT(*) FROM predictive_vehicle_maintenance
+             GROUP BY car_id, risk_level ORDER BY car_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            history,
+            [
+                ("fallback".to_string(), "low".to_string(), 2),
+                ("with-trips".to_string(), "medium".to_string(), 2),
+            ]
+        );
+    }
 }

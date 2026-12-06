@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
 
 use crate::{
     error::{AppError, AppResult},
@@ -169,7 +169,7 @@ fn map_insert_error(error: sqlx::Error) -> AppError {
 }
 
 async fn validate_resource(
-    pool: &PgPool,
+    transaction: &mut Transaction<'_, Postgres>,
     requester_id: &str,
     requester_role: &str,
     request_type: &str,
@@ -182,19 +182,15 @@ async fn validate_resource(
 
     match resource_type {
         "firearm_allocation" => {
-            let row = sqlx::query("SELECT guard_id, status FROM firearm_allocations WHERE id = $1")
-                .bind(resource_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| AppError::DatabaseError(format!("Resource lookup failed: {}", e)))?
-                .ok_or_else(|| AppError::NotFound("Firearm allocation not found".to_string()))?;
+            let (guard_id, status): (String, String) = sqlx::query_as(
+                "SELECT guard_id, status FROM firearm_allocations WHERE id = $1 FOR SHARE",
+            )
+            .bind(resource_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Resource lookup failed: {}", e)))?
+            .ok_or_else(|| AppError::NotFound("Firearm allocation not found".to_string()))?;
 
-            let guard_id: String = row.try_get("guard_id").map_err(|e| {
-                AppError::DatabaseError(format!("Failed to read allocation owner: {}", e))
-            })?;
-            let status: String = row.try_get("status").map_err(|e| {
-                AppError::DatabaseError(format!("Failed to read allocation status: {}", e))
-            })?;
             if guard_id != requester_id
                 && (utils::normalize_role(requester_role) == "guard"
                     || matches!(request_type, "deposit" | "return"))
@@ -211,10 +207,10 @@ async fn validate_resource(
         }
         "equipment" => {
             let assigned_to = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT assigned_to_guard_id FROM equipment WHERE id = $1",
+                "SELECT assigned_to_guard_id FROM equipment WHERE id = $1 FOR SHARE",
             )
             .bind(resource_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut **transaction)
             .await
             .map_err(|e| AppError::DatabaseError(format!("Resource lookup failed: {}", e)))?
             .ok_or_else(|| AppError::NotFound("Equipment not found".to_string()))?;
@@ -229,20 +225,22 @@ async fn validate_resource(
             }
         }
         "firearm" => {
-            sqlx::query_scalar::<_, String>("SELECT id FROM firearms WHERE id = $1")
+            sqlx::query_scalar::<_, String>("SELECT id FROM firearms WHERE id = $1 FOR KEY SHARE")
                 .bind(resource_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut **transaction)
                 .await
                 .map_err(|e| AppError::DatabaseError(format!("Resource lookup failed: {}", e)))?
                 .ok_or_else(|| AppError::NotFound("Firearm not found".to_string()))?;
         }
         "armored_car" => {
-            sqlx::query_scalar::<_, String>("SELECT id FROM armored_cars WHERE id = $1")
-                .bind(resource_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| AppError::DatabaseError(format!("Resource lookup failed: {}", e)))?
-                .ok_or_else(|| AppError::NotFound("Armored car not found".to_string()))?;
+            sqlx::query_scalar::<_, String>(
+                "SELECT id FROM armored_cars WHERE id = $1 FOR KEY SHARE",
+            )
+            .bind(resource_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Resource lookup failed: {}", e)))?
+            .ok_or_else(|| AppError::NotFound("Armored car not found".to_string()))?;
         }
         _ => {
             return Err(AppError::BadRequest(
@@ -476,8 +474,12 @@ pub(crate) async fn create_request(
         255,
     )?;
 
+    let id = utils::generate_id();
+    let mut transaction = pool.begin().await.map_err(|e| {
+        AppError::DatabaseError(format!("Failed to start request transaction: {}", e))
+    })?;
     validate_resource(
-        pool,
+        &mut transaction,
         requester_id,
         requester_role,
         &request_type,
@@ -485,11 +487,6 @@ pub(crate) async fn create_request(
         resource_id.as_deref(),
     )
     .await?;
-
-    let id = utils::generate_id();
-    let mut transaction = pool.begin().await.map_err(|e| {
-        AppError::DatabaseError(format!("Failed to start request transaction: {}", e))
-    })?;
 
     validate_request_context(
         &mut transaction,
@@ -541,13 +538,14 @@ pub(crate) async fn create_request(
     )
     .await?;
     audit_request_write(&mut transaction, audit, requester_id, &id, None).await?;
+    let request = get_request(&mut *transaction, requester_id, requester_role, &id).await?;
 
     transaction
         .commit()
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to commit request: {}", e)))?;
 
-    get_request(pool, requester_id, requester_role, &id).await
+    Ok(request)
 }
 
 pub async fn list_requests(
@@ -658,8 +656,8 @@ pub async fn list_requests(
     }))
 }
 
-pub async fn get_request(
-    pool: &PgPool,
+pub async fn get_request<'e>(
+    executor: impl PgExecutor<'e>,
     actor_id: &str,
     actor_role: &str,
     request_id: &str,
@@ -687,7 +685,7 @@ pub async fn get_request(
     )
     .bind(request_id)
     .bind(full_access)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to load request: {}", e)))?
     .ok_or_else(|| AppError::NotFound("Operational request not found".to_string()))?;
@@ -784,10 +782,11 @@ pub(crate) async fn archive_request(
         Some("archive"),
     )
     .await?;
+    let request = get_request(&mut *transaction, actor_id, actor_role, request_id).await?;
     transaction.commit().await.map_err(|error| {
         AppError::DatabaseError(format!("Failed to commit request archive: {error}"))
     })?;
-    get_request(pool, actor_id, actor_role, request_id).await
+    Ok(request)
 }
 
 pub async fn get_my_resources(
@@ -1029,13 +1028,14 @@ pub(crate) async fn transition_request(
     )
     .await?;
     audit_request_write(&mut transaction, audit, actor_id, request_id, Some(action)).await?;
+    let request = get_request(&mut *transaction, actor_id, actor_role, request_id).await?;
 
     transaction
         .commit()
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to commit request update: {}", e)))?;
 
-    get_request(pool, actor_id, actor_role, request_id).await
+    Ok(request)
 }
 
 async fn fulfill_linked_resource(
@@ -1197,18 +1197,26 @@ pub(crate) async fn resubmit_request(
         Some("resubmit"),
     )
     .await?;
+    let request = get_request(&mut *transaction, actor_id, actor_role, request_id).await?;
     transaction
         .commit()
         .await
         .map_err(|e| AppError::DatabaseError(format!("Failed to commit resubmission: {}", e)))?;
 
-    get_request(pool, actor_id, actor_role, request_id).await
+    Ok(request)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{constrained_value, required_text, validate_creation, validate_date, PRIORITIES};
-    use crate::models::CreateOperationalRequest;
+    use super::{
+        constrained_value, create_request, required_text, transition_request, validate_creation,
+        validate_date, validate_resource, RequestAudit, PRIORITIES,
+    };
+    use crate::{
+        error::AppError,
+        models::{CreateOperationalRequest, OperationalRequestDecision},
+    };
+    use sqlx::PgPool;
 
     fn request(request_type: &str) -> CreateOperationalRequest {
         CreateOperationalRequest {
@@ -1257,5 +1265,140 @@ mod tests {
     fn date_filters_require_iso_dates() {
         assert!(validate_date(Some("2026-09-09".to_string()), "Start date").is_ok());
         assert!(validate_date(Some("09/09/2026".to_string()), "Start date").is_err());
+    }
+
+    async fn seed_request_fixture(pool: &PgPool) {
+        crate::db::run_migrations(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, email, username, password, role, full_name, phone_number)
+             VALUES ('request-guard', 'guard@example.test', 'request-guard', 'fixture',
+                     'guard', 'Fixture Guard', '0000000000'),
+                    ('request-admin', 'admin@example.test', 'request-admin', 'fixture',
+                     'admin', 'Fixture Admin', '0000000000')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn request_audit() -> RequestAudit<'static> {
+        RequestAudit {
+            source_ip: "127.0.0.1".to_string(),
+            user_agent: None,
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated PostgreSQL instance"]
+    async fn request_resource_ownership_stays_locked_until_transaction_finishes(pool: PgPool) {
+        seed_request_fixture(&pool).await;
+        sqlx::query(
+            "INSERT INTO equipment (id, equipment_type, assigned_to_guard_id)
+             VALUES ('fixture-radio', 'radio', 'request-guard')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut request_transaction = pool.begin().await.unwrap();
+        validate_resource(
+            &mut request_transaction,
+            "request-guard",
+            "guard",
+            "return",
+            Some("equipment"),
+            Some("fixture-radio"),
+        )
+        .await
+        .unwrap();
+
+        let mut concurrent = pool.begin().await.unwrap();
+        let blocked = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM equipment WHERE id = 'fixture-radio' FOR UPDATE NOWAIT",
+        )
+        .fetch_one(&mut *concurrent)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            blocked.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+        concurrent.rollback().await.unwrap();
+        request_transaction.commit().await.unwrap();
+
+        sqlx::query("UPDATE equipment SET assigned_to_guard_id = NULL WHERE id = 'fixture-radio'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut payload = request("return");
+        payload.resource_type = Some("equipment".to_string());
+        payload.resource_id = Some("fixture-radio".to_string());
+        assert!(matches!(
+            create_request(&pool, "request-guard", "guard", payload, request_audit()).await,
+            Err(AppError::Forbidden(_))
+        ));
+        let request_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operational_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(request_count, 0);
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated PostgreSQL instance"]
+    async fn request_response_projection_failure_rolls_back_transition(pool: PgPool) {
+        seed_request_fixture(&pool).await;
+        let created = create_request(
+            &pool,
+            "request-guard",
+            "guard",
+            request("service"),
+            request_audit(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.status, "pending");
+
+        // Model an incompatible legacy projection while letting the write and its side effects succeed.
+        sqlx::raw_sql(
+            "ALTER TABLE operational_requests ALTER COLUMN updated_at DROP NOT NULL;
+             CREATE FUNCTION fixture_null_request_timestamp() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN NEW.updated_at := NULL; RETURN NEW; END;
+             $$;
+             CREATE TRIGGER fixture_null_request_timestamp BEFORE UPDATE ON operational_requests
+             FOR EACH ROW EXECUTE FUNCTION fixture_null_request_timestamp();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let result = transition_request(
+            &pool,
+            "request-admin",
+            "admin",
+            &created.id,
+            "approve",
+            OperationalRequestDecision { reason: None },
+            request_audit(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::DatabaseError(message)) if message.contains("Failed to load request"))
+        );
+        let (status, events, notifications, audits): (String, i64, i64, i64) = sqlx::query_as(
+            "SELECT r.status,
+                    (SELECT COUNT(*) FROM operational_request_events WHERE request_id = r.id),
+                    (SELECT COUNT(*) FROM notifications WHERE related_request_id = r.id),
+                    (SELECT COUNT(*) FROM audit_logs WHERE entity_id = r.id)
+             FROM operational_requests r WHERE r.id = $1",
+        )
+        .bind(&created.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (status.as_str(), events, notifications, audits),
+            ("pending", 1, 1, 1)
+        );
     }
 }

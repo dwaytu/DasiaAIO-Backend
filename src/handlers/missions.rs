@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::{
     error::{AppError, AppResult},
+    services::shift_relief::{guard_has_shift_conflict, STAFFED_SHIFT_STATUSES},
     utils,
 };
 
@@ -173,7 +174,7 @@ pub async fn assign_mission(
              SELECT 1
              FROM shifts s
              WHERE s.guard_id = users.id
-               AND s.status IN ('scheduled', 'in_progress')
+               AND s.status = ANY($5::text[])
                AND s.start_time < $2
                AND s.end_time > $1
          )
@@ -184,9 +185,20 @@ pub async fn assign_mission(
     .bind(end_time)
     .bind(payload.guards_required as i64)
     .bind(guard_ids.as_deref())
+    .bind(STAFFED_SHIFT_STATUSES)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to query guards: {}", e)))?;
+
+    // Recheck after locking because another writer may have committed a shift
+    // after the selection statement took its snapshot.
+    let mut available_guards = Vec::with_capacity(guards.len());
+    for guard in guards {
+        if !guard_has_shift_conflict(&mut tx, &guard.id, start_time, end_time, None).await? {
+            available_guards.push(guard);
+        }
+    }
+    let guards = available_guards;
 
     if guards.len() < payload.guards_required as usize {
         return Err(AppError::BadRequest(format!(
@@ -579,6 +591,26 @@ mod tests {
         assert_eq!(details["guards"][0]["id"], "guard");
         assert_eq!(details["firearm_count"], 1);
         assert_eq!(details["firearms"][0]["id"], "linked-record");
+
+        sqlx::query(
+            "INSERT INTO shifts (id, guard_id, start_time, end_time, client_site, status)
+             VALUES ('active-conflict', 'third-guard', '2030-01-02T00:00:00Z',
+                     '2030-01-02T01:00:00Z', 'Other site', 'active')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conflicting = request.clone();
+        conflicting["guard_id"] = json!("third-guard");
+        assert!(matches!(
+            assign_mission(
+                State(Arc::new(pool.clone())),
+                headers.clone(),
+                Json(serde_json::from_value(conflicting).unwrap())
+            )
+            .await,
+            Err(AppError::BadRequest(message)) if message.contains("Insufficient guards")
+        ));
 
         request["date"] = json!("2030-01-03");
         request["start_time"] = json!("07:00");
