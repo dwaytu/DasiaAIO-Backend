@@ -360,7 +360,7 @@ pub async fn get_all_users(
                         UNION ALL
                         SELECT MAX(client_evaluations.created_at) AS activity_at FROM client_evaluations WHERE client_evaluations.guard_id = users.id
                         UNION ALL
-                        SELECT MAX(support_tickets.updated_at) AS activity_at FROM support_tickets WHERE support_tickets.guard_id = users.id
+                        SELECT MAX(support_tickets.created_at) AS activity_at FROM support_tickets WHERE support_tickets.guard_id = users.id
                         UNION ALL
                         SELECT MAX(audit_logs.created_at) AS activity_at FROM audit_logs WHERE audit_logs.actor_user_id = users.id AND audit_logs.result = 'success'
                     ) AS recorded_activity

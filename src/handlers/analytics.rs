@@ -1,6 +1,6 @@
 use axum::extract::Query;
 use axum::{extract::State, http::HeaderMap, Json};
-use chrono::{DateTime, Days, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Days, FixedOffset, NaiveDate, TimeDelta, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
@@ -16,6 +16,7 @@ use crate::{
 
 #[derive(Debug, Serialize)]
 pub struct AnalyticsResponse {
+    pub period: AnalyticsPeriod,
     pub overview: OverviewStats,
     pub performance_metrics: PerformanceMetrics,
     pub resource_utilization: ResourceUtilization,
@@ -104,6 +105,30 @@ pub struct MissionStats {
 #[derive(Debug, Deserialize)]
 pub struct AnalyticsQuery {
     pub days: Option<i64>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AnalyticsPeriod {
+    from: NaiveDate,
+    to: NaiveDate,
+}
+
+fn analytics_period(query: AnalyticsQuery) -> AppResult<AnalyticsPeriod> {
+    match (query.from, query.to) {
+        (Some(from), Some(to)) if from <= to => Ok(AnalyticsPeriod { from, to }),
+        (Some(_), Some(_)) => Err(AppError::BadRequest("From must be on or before To".into())),
+        (None, None) => {
+            let to = (Utc::now().naive_utc() + TimeDelta::hours(8)).date();
+            let days = query.days.unwrap_or(30).clamp(7, 90);
+            let from = to - TimeDelta::days(days - 1);
+            Ok(AnalyticsPeriod { from, to })
+        }
+        _ => Err(AppError::BadRequest(
+            "Provide both From and To dates".into(),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,7 +330,8 @@ pub async fn get_analytics(
     Query(query): Query<AnalyticsQuery>,
 ) -> AppResult<Json<AnalyticsResponse>> {
     let _claims = utils::require_min_role(&headers, "supervisor")?;
-    let period_days = query.days.unwrap_or(30).clamp(7, 90);
+    let period = analytics_period(query)?;
+    let period_days = (period.to - period.from).num_days() + 1;
 
     let resource_snapshot =
         crate::services::analytics_service::fetch_resource_snapshot(db.as_ref()).await?;
@@ -392,12 +418,7 @@ pub async fn get_analytics(
     .unwrap_or(0.0);
 
     let attendance_trend = sqlx::query_as::<_, AttendanceTrendPoint>(
-        r#"WITH bounds AS (
-            SELECT
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date - (($1::BIGINT - 1) * INTERVAL '1 day')) AT TIME ZONE 'Asia/Manila') AS starts_at,
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila') AS ends_at
-        )
-        SELECT
+        r#"SELECT
             DATE(timezone('Asia/Manila', report.start_time)) AS date,
             COUNT(*) AS scheduled_shifts,
             COUNT(*) FILTER (WHERE report.attended) AS attended_shifts,
@@ -409,15 +430,15 @@ pub async fn get_analytics(
             COUNT(*) FILTER (WHERE report.punctuality_status = 'late') AS late_check_ins,
             COUNT(*) FILTER (WHERE report.absent) AS no_shows
         FROM shift_attendance_reporting report
-        CROSS JOIN bounds
         WHERE report.current_assignment
           AND report.status NOT IN ('cancelled', 'canceled')
-          AND report.start_time >= bounds.starts_at
-          AND report.start_time < bounds.ends_at
+          AND report.start_time >= ($1::date::timestamp AT TIME ZONE 'Asia/Manila')
+          AND report.start_time < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Manila')
         GROUP BY date
         ORDER BY date ASC"#,
     )
-    .bind(period_days)
+    .bind(period.from)
+    .bind(period.to)
     .fetch_all(db.as_ref())
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to fetch attendance trend: {e}")))?;
@@ -431,11 +452,15 @@ pub async fn get_analytics(
         0.0
     };
 
-    let evaluation_report =
-        crate::services::analytics_service::fetch_evaluation_analytics(db.as_ref(), period_days)
-            .await?;
+    let evaluation_report = crate::services::analytics_service::fetch_evaluation_analytics(
+        db.as_ref(),
+        period.from,
+        period.to,
+    )
+    .await?;
 
     let response = AnalyticsResponse {
+        period,
         overview: OverviewStats {
             total_guards: resource_snapshot.total_guards,
             active_guards: resource_snapshot.guards_on_duty,
@@ -516,10 +541,13 @@ pub async fn get_evaluation_analytics(
     Query(query): Query<AnalyticsQuery>,
 ) -> AppResult<Json<EvaluationAnalyticsResponse>> {
     let _claims = utils::require_min_role(&headers, "supervisor")?;
-    let period_days = query.days.unwrap_or(30).clamp(7, 90);
-    let response =
-        crate::services::analytics_service::fetch_evaluation_analytics(db.as_ref(), period_days)
-            .await?;
+    let period = analytics_period(query)?;
+    let response = crate::services::analytics_service::fetch_evaluation_analytics(
+        db.as_ref(),
+        period.from,
+        period.to,
+    )
+    .await?;
     Ok(Json(response))
 }
 

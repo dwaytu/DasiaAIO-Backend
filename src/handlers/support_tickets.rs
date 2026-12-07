@@ -1,9 +1,10 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     http::StatusCode,
     Json,
 };
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -11,8 +12,60 @@ use std::sync::Arc;
 use crate::{
     error::{AppError, AppResult},
     models::{CreateSupportTicketRequest, SupportTicket},
+    services::support_tickets,
     utils,
 };
+
+#[derive(Deserialize)]
+pub struct QueueQuery {
+    page: Option<i64>,
+    page_size: Option<i64>,
+    owner_id: Option<String>,
+    status: Option<String>,
+}
+
+pub async fn list_tickets(
+    State(db): State<Arc<PgPool>>,
+    headers: HeaderMap,
+    Query(query): Query<QueueQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    utils::require_min_role(&headers, "supervisor")?;
+    let status = match query.status.as_deref() {
+        status @ (None | Some("open" | "in_progress" | "resolved" | "closed")) => status,
+        _ => return Err(AppError::BadRequest("Unknown ticket status filter".into())),
+    };
+    let (page, page_size, offset) = utils::resolve_pagination(
+        utils::PaginationQuery {
+            page: query.page,
+            page_size: query.page_size,
+        },
+        10,
+        100,
+    );
+    let (total, items) =
+        support_tickets::list(&db, query.owner_id.as_deref(), status, page_size, offset).await?;
+
+    Ok(Json(
+        json!({ "total": total, "page": page, "pageSize": page_size, "items": items }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateTicketRequest {
+    status: support_tickets::TicketStatusUpdate,
+}
+
+pub async fn update_ticket(
+    State(db): State<Arc<PgPool>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateTicketRequest>,
+) -> AppResult<Json<SupportTicket>> {
+    utils::require_min_role(&headers, "supervisor")?;
+    Ok(Json(
+        support_tickets::update_status(&db, &id, payload.status).await?,
+    ))
+}
 
 pub async fn get_guard_tickets(
     State(db): State<Arc<PgPool>>,

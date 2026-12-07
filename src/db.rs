@@ -2678,7 +2678,7 @@ mod tests {
     async fn legacy_support_ticket_migration_preserves_ownership_and_contents(pool: PgPool) {
         sqlx::raw_sql(
             r#"
-            CREATE TABLE users (id VARCHAR(36) PRIMARY KEY);
+            CREATE TABLE users (id VARCHAR(36) PRIMARY KEY, username TEXT, full_name TEXT);
             INSERT INTO users (id) VALUES ('fixture-guard');
             CREATE TABLE support_tickets (
                 id VARCHAR(255) PRIMARY KEY,
@@ -2692,7 +2692,8 @@ mod tests {
             );
             CREATE INDEX idx_support_tickets_user_id ON support_tickets(user_id);
             INSERT INTO support_tickets (id, user_id, title, description, category)
-            VALUES ('fixture-ticket', 'fixture-guard', 'Fixture subject', 'Fixture message', 'question');
+            VALUES ('fixture-ticket', 'fixture-guard', 'Fixture subject', 'Fixture message', 'question'),
+                   ('unassigned-ticket', NULL, 'Unassigned subject', 'Fixture message', 'question');
             "#,
         )
         .execute(&pool)
@@ -2722,6 +2723,17 @@ mod tests {
                 "question".into()
             )
         );
+
+        use crate::services::support_tickets::{list, update_status, TicketStatusUpdate};
+        let (total, tickets) = list(&pool, None, None, 10, 0)
+            .await
+            .expect("list the legacy queue");
+        assert_eq!(total, 2);
+        assert_eq!(tickets.len(), 2);
+        let updated = update_status(&pool, "unassigned-ticket", TicketStatusUpdate::Resolved)
+            .await
+            .expect("resolve a legacy ticket without a requester");
+        assert_eq!(updated.status, "resolved");
 
         let invalid_owner = sqlx::query(
             "INSERT INTO support_tickets (id, guard_id, subject, message) VALUES ($1, $2, $3, $4)",

@@ -142,51 +142,42 @@ pub async fn fetch_resource_snapshot(pool: &PgPool) -> AppResult<ResourceSnapsho
 
 pub async fn fetch_evaluation_analytics(
     pool: &PgPool,
-    period_days: i64,
+    from: NaiveDate,
+    to: NaiveDate,
 ) -> AppResult<EvaluationAnalyticsResponse> {
-    let period_days = period_days.clamp(7, 90);
+    let period_days = (to - from).num_days() + 1;
     let summary = sqlx::query_as::<_, EvaluationSummaryRow>(
         r#"
-        WITH bounds AS (
-            SELECT
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date - (($1::BIGINT - 1) * INTERVAL '1 day')) AT TIME ZONE 'Asia/Manila') AS starts_at,
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila') AS ends_at
-        )
         SELECT
             COUNT(*)::BIGINT AS total_evaluations,
             COUNT(DISTINCT guard_id)::BIGINT AS guards_evaluated,
             COALESCE(AVG(rating), 0)::DOUBLE PRECISION AS average_rating,
             COUNT(*) FILTER (WHERE rating < 3)::BIGINT AS low_rating_count
         FROM client_evaluations
-        CROSS JOIN bounds
-        WHERE created_at >= bounds.starts_at
-          AND created_at < bounds.ends_at
+        WHERE created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Manila')
+          AND created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Manila')
         "#,
     )
-    .bind(period_days)
+    .bind(from)
+    .bind(to)
     .fetch_one(pool)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to fetch evaluation summary: {}", e)))?;
 
     let rating_distribution = sqlx::query_as::<_, EvaluationRatingBucket>(
         r#"
-        WITH bounds AS (
-            SELECT
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date - (($1::BIGINT - 1) * INTERVAL '1 day')) AT TIME ZONE 'Asia/Manila') AS starts_at,
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila') AS ends_at
-        )
         SELECT bucket::INTEGER AS rating, COUNT(ce.id)::BIGINT AS count
         FROM generate_series(1, 5) AS bucket
-        CROSS JOIN bounds
         LEFT JOIN client_evaluations ce
           ON ROUND(ce.rating)::INTEGER = bucket
-         AND ce.created_at >= bounds.starts_at
-         AND ce.created_at < bounds.ends_at
+         AND ce.created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Manila')
+         AND ce.created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Manila')
         GROUP BY bucket
         ORDER BY bucket
         "#,
     )
-    .bind(period_days)
+    .bind(from)
+    .bind(to)
     .fetch_all(pool)
     .await
     .map_err(|e| {
@@ -195,24 +186,19 @@ pub async fn fetch_evaluation_analytics(
 
     let trend = sqlx::query_as::<_, EvaluationTrendPoint>(
         r#"
-        WITH bounds AS (
-            SELECT
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date - (($1::BIGINT - 1) * INTERVAL '1 day')) AT TIME ZONE 'Asia/Manila') AS starts_at,
-                ((timezone('Asia/Manila', CURRENT_TIMESTAMP)::date + INTERVAL '1 day') AT TIME ZONE 'Asia/Manila') AS ends_at
-        )
         SELECT
             DATE(timezone('Asia/Manila', created_at)) AS date,
             ROUND(AVG(rating)::NUMERIC, 2)::DOUBLE PRECISION AS average_rating,
             COUNT(*)::BIGINT AS evaluation_count
         FROM client_evaluations
-        CROSS JOIN bounds
-        WHERE created_at >= bounds.starts_at
-          AND created_at < bounds.ends_at
+        WHERE created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Manila')
+          AND created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Manila')
         GROUP BY DATE(timezone('Asia/Manila', created_at))
         ORDER BY DATE(timezone('Asia/Manila', created_at)) ASC
         "#,
     )
-    .bind(period_days)
+    .bind(from)
+    .bind(to)
     .fetch_all(pool)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to fetch evaluation trend: {}", e)))?;

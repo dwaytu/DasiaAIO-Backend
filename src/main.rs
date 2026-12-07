@@ -1016,14 +1016,25 @@ fn build_router(db: Arc<sqlx::PgPool>, cors_layer: tower_http::cors::CorsLayer) 
         // Support tickets routes
         .route(
             "/api/support-tickets",
-            post(handlers::support_tickets::create_ticket)
-                .route_layer(axum_middleware::from_fn(
-                    middleware::authz::require_authenticated,
-                ))
-                .route_layer(axum_middleware::from_fn_with_state(
+            get(handlers::support_tickets::list_tickets).merge(
+                post(handlers::support_tickets::create_ticket)
+                    .route_layer(axum_middleware::from_fn(
+                        middleware::authz::require_authenticated,
+                    ))
+                    .route_layer(axum_middleware::from_fn_with_state(
+                        db.clone(),
+                        middleware::audit::audit_write_requests,
+                    )),
+            ),
+        )
+        .route(
+            "/api/support-tickets/:ticket_id/status",
+            patch(handlers::support_tickets::update_ticket).route_layer(
+                axum_middleware::from_fn_with_state(
                     db.clone(),
                     middleware::audit::audit_write_requests,
-                )),
+                ),
+            ),
         )
         .route(
             "/api/support-tickets/:guard_id",

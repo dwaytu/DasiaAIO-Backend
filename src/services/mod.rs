@@ -19,5 +19,6 @@ pub mod replacement_scoring_service;
 pub mod road_matching;
 pub mod shift_alert_service;
 pub mod shift_relief;
+pub mod support_tickets;
 pub mod tracking_consent_audit;
 pub mod vehicle_predictive_service;

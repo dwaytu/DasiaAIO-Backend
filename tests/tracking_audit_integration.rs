@@ -2133,9 +2133,61 @@ async fn reporting_routes_enforce_staff_scope_and_attendance_ownership(
     assert_eq!(filtered["total"], 1);
     assert_eq!(filtered["items"][0]["attendanceId"], attendance);
     assert_eq!(filtered["items"][0]["guardId"], owner);
+
+    // A single Manila day crosses UTC dates. Include midnight at its start and
+    // the final second, while excluding both neighboring dates.
+    for timestamp in [
+        "2020-02-27T15:59:59Z",
+        "2020-02-27T16:00:00Z",
+        "2020-02-28T15:59:59Z",
+        "2020-02-28T16:00:00Z",
+    ] {
+        sqlx::query(
+            "INSERT INTO shifts (id, guard_id, start_time, end_time, client_site)
+             VALUES ($1, $2, $3::text::timestamptz, $3::text::timestamptz + INTERVAL '1 second', 'Reporting fixture')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&owner)
+        .bind(timestamp)
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO client_evaluations (id, guard_id, evaluator_name, rating, created_at)
+             VALUES ($1, $2, 'Reporting fixture', 4, $3::text::timestamptz)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&owner)
+        .bind(timestamp)
+        .execute(&db)
+        .await?;
+    }
+    let report = client
+        .get(format!("{url}/api/analytics?from=2020-02-28&to=2020-02-28"))
+        .bearer_auth(&staff[0])
+        .send()
+        .await?;
+    assert_eq!(report.status(), StatusCode::OK);
+    let report = response_json(report).await;
+    assert_eq!(
+        report["period"],
+        json!({ "from": "2020-02-28", "to": "2020-02-28" })
+    );
+    assert_eq!(report["attendance_analytics"]["period_days"], 1);
+    assert_eq!(report["attendance_analytics"]["total_scheduled_shifts"], 2);
+    assert_eq!(report["attendance_trend"][0]["date"], "2020-02-28");
+    assert_eq!(report["evaluation_analytics"]["period_days"], 1);
+    assert_eq!(report["evaluation_analytics"]["total_evaluations"], 2);
+    assert_eq!(
+        report["evaluation_analytics"]["rating_distribution"][3]["count"],
+        2
+    );
+    assert_eq!(report["evaluation_trend"][0]["date"], "2020-02-28");
+
     for path in [
         "/api/attendance/dtr?from=invalid-date",
         "/api/analytics/guard-performance-report?from=invalid-date",
+        "/api/analytics?from=2020-02-28",
+        "/api/analytics?from=2020-02-29&to=2020-02-28",
     ] {
         assert_eq!(
             client
@@ -2607,10 +2659,12 @@ async fn support_tickets_and_feedback_enforce_recipient_and_reviewer_roles(
             .fetch_one(&db)
             .await?;
     assert_eq!(count, 0);
-    assert_eq!(
-        create(&owner_token).send().await?.status(),
-        StatusCode::CREATED
-    );
+    let created = create(&owner_token).send().await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let ticket_id = response_json(created).await["ticketId"]
+        .as_str()
+        .expect("created ticket ID")
+        .to_owned();
     let tickets = |token: &str| {
         client
             .get(format!("{ticket_path}/{owner}"))
@@ -2625,6 +2679,59 @@ async fn support_tickets_and_feedback_enforce_recipient_and_reviewer_roles(
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response_json(response).await["total"], 1);
     }
+
+    let queue = |token: &str| client.get(&ticket_path).bearer_auth(token);
+    assert_eq!(
+        queue(&owner_token).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for token in [&supervisor_token, &admin_token, &superadmin_token] {
+        let response = queue(token)
+            .query(&[
+                ("owner_id", owner.as_str()),
+                ("status", "open"),
+                ("page", "1"),
+                ("page_size", "1"),
+            ])
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["id"], ticket_id);
+        assert!(body["items"][0]["requester_name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty()));
+    }
+    let update = |token: &str, status| {
+        client
+            .patch(format!("{ticket_path}/{ticket_id}/status"))
+            .bearer_auth(token)
+            .json(&json!({ "status": status }))
+    };
+    assert_eq!(
+        update(&owner_token, "resolved").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let started = update(&supervisor_token, "in_progress").send().await?;
+    assert_eq!(started.status(), StatusCode::OK);
+    assert_eq!(response_json(started).await["status"], "in_progress");
+    let resolved = update(&admin_token, "resolved").send().await?;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved = response_json(resolved).await;
+    assert_eq!(resolved["status"], "resolved");
+    let retry = update(&superadmin_token, "resolved").send().await?;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(retry).await["updated_at"],
+        resolved["updated_at"]
+    );
+    assert_eq!(
+        update(&admin_token, "in_progress").send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    let personal = response_json(tickets(&owner_token).send().await?).await;
+    assert_eq!(personal["tickets"][0]["status"], "resolved");
 
     let feedback_path = format!("{url}/api/feedback");
     let feedback = |rating| {
