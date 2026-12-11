@@ -343,7 +343,7 @@ pub async fn get_all_users(
     let users = sqlx::query_as::<_, UserResponse>(
         r#"
         SELECT
-            users.id, users.email, users.username, users.role,
+            users.id, users.email, users.username, users.role, users.status,
             users.full_name, users.phone_number, users.guard_number, users.guard_code,
             users.license_number, users.license_issued_date, users.license_expiry_date,
             users.address, users.profile_photo, users.verified, users.last_seen_at,
@@ -393,7 +393,7 @@ pub async fn get_guards(
     let _claims = utils::require_min_role(&headers, "supervisor")?;
 
     let guards = sqlx::query_as::<_, UserResponse>(
-        r#"SELECT id, email, username, role, full_name, phone_number,
+        r#"SELECT id, email, username, role, status, full_name, phone_number,
                   guard_number, guard_code, license_number, license_issued_date, license_expiry_date, address,
                   profile_photo, verified, last_seen_at, last_seen_at AS last_activity_at, created_at, updated_at
            FROM users
@@ -597,7 +597,7 @@ pub async fn get_user_by_id(
     let _claims = utils::require_self_or_min_role(&headers, &id, "supervisor")?;
 
     let user = sqlx::query_as::<_, UserResponse>(
-        "SELECT id, email, username, role, full_name, phone_number, guard_number, guard_code, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, last_seen_at, last_seen_at AS last_activity_at, created_at, updated_at FROM users WHERE id = $1"
+        "SELECT id, email, username, role, status, full_name, phone_number, guard_number, guard_code, license_number, license_issued_date, license_expiry_date, address, profile_photo, verified, last_seen_at, last_seen_at AS last_activity_at, created_at, updated_at FROM users WHERE id = $1"
     )
     .bind(&id)
     .fetch_optional(db.as_ref())

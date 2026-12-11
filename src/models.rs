@@ -75,6 +75,7 @@ pub struct UserResponse {
     pub email: String,
     pub username: String,
     pub role: String,
+    pub status: Option<String>,
     pub full_name: String,
     pub phone_number: String,
     pub guard_number: Option<i32>,

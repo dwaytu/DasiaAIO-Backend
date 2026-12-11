@@ -2289,6 +2289,11 @@ async fn profile_and_directory_reads_keep_role_boundaries_and_omit_credentials(
     let client = Client::new();
     let owner = create_fixture_user(&db, "guard", "fictional-profile-marker").await?;
     let other = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    let inactive = create_fixture_user(&db, "guard", "unused-fixture-password").await?;
+    sqlx::query("UPDATE users SET status = 'inactive' WHERE id = $1")
+        .bind(&inactive)
+        .execute(&db)
+        .await?;
     let owner_token = build_token("guard", &owner);
     let other_token = build_token("guard", &other);
     let mut staff_tokens = Vec::new();
@@ -2301,6 +2306,7 @@ async fn profile_and_directory_reads_keep_role_boundaries_and_omit_credentials(
         assert_eq!(profile["id"], owner);
         assert_eq!(profile["role"], "guard");
         assert_eq!(profile["full_name"], "Fictional integration user");
+        assert_eq!(profile["status"], "active");
         assert!(profile.get("last_activity_at").is_some());
         assert!(profile.get("password").is_none());
         assert!(!profile.to_string().contains("fictional-profile-marker"));
@@ -2354,6 +2360,11 @@ async fn profile_and_directory_reads_keep_role_boundaries_and_omit_credentials(
                 .find(|profile| profile["id"] == owner)
                 .ok_or("missing fixture profile")?;
             check_profile(own_profile);
+            let inactive_profile = entries
+                .iter()
+                .find(|profile| profile["id"] == inactive)
+                .ok_or("missing inactive fixture profile")?;
+            assert_eq!(inactive_profile["status"], "inactive");
         }
     }
     Ok(())
