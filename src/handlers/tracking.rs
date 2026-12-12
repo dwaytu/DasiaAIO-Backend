@@ -353,7 +353,7 @@ pub struct UpsertClientSiteRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-pub struct CreateClientSiteWithGeofenceRequest {
+pub struct ClientSiteWithGeofenceRequest {
     pub name: String,
     pub address: Option<String>,
     pub latitude: f64,
@@ -2543,7 +2543,7 @@ pub async fn create_client_site(
 pub async fn create_client_site_with_geofence(
     State(db): State<Arc<PgPool>>,
     headers: HeaderMap,
-    Json(payload): Json<CreateClientSiteWithGeofenceRequest>,
+    Json(payload): Json<ClientSiteWithGeofenceRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
     let claims = utils::require_min_role(&headers, "supervisor")?;
 
@@ -2640,13 +2640,54 @@ pub async fn update_client_site(
     Path(site_id): Path<String>,
     Json(payload): Json<UpsertClientSiteRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let claims = utils::require_min_role(&headers, "supervisor")?;
+    save_client_site_settings(&db, &headers, &site_id, payload, None).await
+}
+
+pub async fn update_client_site_with_geofence(
+    State(db): State<Arc<PgPool>>,
+    headers: HeaderMap,
+    Path(site_id): Path<String>,
+    Json(payload): Json<ClientSiteWithGeofenceRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let site = UpsertClientSiteRequest {
+        name: payload.name,
+        address: payload.address,
+        latitude: payload.latitude,
+        longitude: payload.longitude,
+        is_active: payload.is_active,
+    };
+    save_client_site_settings(
+        &db,
+        &headers,
+        &site_id,
+        site,
+        Some(payload.geofence_radius_km),
+    )
+    .await
+}
+
+async fn save_client_site_settings(
+    db: &PgPool,
+    headers: &HeaderMap,
+    site_id: &str,
+    payload: UpsertClientSiteRequest,
+    radius: Option<f64>,
+) -> AppResult<Json<serde_json::Value>> {
+    let claims = utils::require_min_role(headers, "supervisor")?;
 
     if payload.name.trim().is_empty() {
         return Err(AppError::BadRequest("Site name is required".to_string()));
     }
 
     validate_coordinates(payload.latitude, payload.longitude)?;
+    if let Some(radius_km) = radius {
+        validate_geofence_payload(&UpsertGeofenceZoneRequest {
+            zone_type: "radius".to_string(),
+            radius_km: Some(radius_km),
+            polygon_points: None,
+            is_active: Some(true),
+        })?;
+    }
 
     let mut transaction = db.begin().await.map_err(tracking_settings_write_error)?;
     let updated = sqlx::query(
@@ -2664,7 +2705,7 @@ pub async fn update_client_site(
     .bind(payload.latitude)
     .bind(payload.longitude)
     .bind(payload.is_active.unwrap_or(true))
-    .bind(&site_id)
+    .bind(site_id)
     .execute(&mut *transaction)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to update client site: {}", e)))?;
@@ -2673,13 +2714,65 @@ pub async fn update_client_site(
         return Err(AppError::NotFound("Client site not found".to_string()));
     }
 
+    let path = if radius.is_some() {
+        format!("/api/tracking/client-sites/{site_id}/with-geofence")
+    } else {
+        format!("/api/tracking/client-sites/{site_id}")
+    };
+    let zone_event = if let Some(radius_km) = radius {
+        // Concurrent map edits serialize on the site UPDATE before looking up the radius.
+        let existing = sqlx::query_scalar::<_, String>(
+            r#"UPDATE site_geofences SET radius_km = $2, is_active = true, updated_at = CURRENT_TIMESTAMP
+               WHERE id = (
+                   SELECT id FROM site_geofences WHERE client_site_id = $1 AND zone_type = 'radius'
+                   ORDER BY created_at DESC, id DESC LIMIT 1
+               )
+               RETURNING id"#,
+        )
+        .bind(site_id)
+        .bind(radius_km)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(tracking_settings_write_error)?;
+        let (zone_id, event) = if let Some(existing_id) = existing {
+            (existing_id, "geofence_zone_updated")
+        } else {
+            let new_id = utils::generate_id();
+            sqlx::query(
+                r#"INSERT INTO site_geofences (id, client_site_id, zone_type, radius_km, is_active, created_by)
+                   VALUES ($1, $2, 'radius', $3, true, $4)"#,
+            )
+            .bind(&new_id)
+            .bind(site_id)
+            .bind(radius_km)
+            .bind(&claims.sub)
+            .execute(&mut *transaction)
+            .await
+            .map_err(tracking_settings_write_error)?;
+            (new_id, "geofence_zone_created")
+        };
+        audit_tracking_settings_write(
+            &mut transaction,
+            headers,
+            &claims.sub,
+            ("site_geofence", &zone_id),
+            "PUT",
+            &path,
+            StatusCode::OK,
+        )
+        .await?;
+        Some(event)
+    } else {
+        None
+    };
+
     audit_tracking_settings_write(
         &mut transaction,
-        &headers,
+        headers,
         &claims.sub,
-        ("client_site", &site_id),
+        ("client_site", site_id),
         "PUT",
-        &format!("/api/tracking/client-sites/{site_id}"),
+        &path,
         StatusCode::OK,
     )
     .await?;
@@ -2689,6 +2782,9 @@ pub async fn update_client_site(
         .map_err(tracking_settings_write_error)?;
 
     publish_tracking_event("client_site_updated");
+    if let Some(event) = zone_event {
+        publish_tracking_event(event);
+    }
 
     Ok(Json(json!({
         "message": "Client site updated",

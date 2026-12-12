@@ -70,6 +70,197 @@ async fn response_json(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test]
+async fn map_site_update_saves_site_and_radius_together() -> Result<(), Box<dyn std::error::Error>>
+{
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let guard_id = create_fixture_user(&db, "guard", "fixture-only").await?;
+    let supervisor = build_token("supervisor", &supervisor_id);
+    let guard = build_token("guard", &guard_id);
+    let site_id = Uuid::new_v4().to_string();
+    let polygon_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO client_sites (id, name, address, latitude, longitude)
+         VALUES ($1, 'Fixture site', 'Original address', 10, 120)",
+    )
+    .bind(&site_id)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO site_geofences (id, client_site_id, zone_type, is_active, polygon_points)
+         VALUES ($1, $2, 'polygon', false, $3)",
+    )
+    .bind(&polygon_id)
+    .bind(&site_id)
+    .bind(json!([
+        {"latitude":10, "longitude":120},
+        {"latitude":10.1, "longitude":120.1},
+        {"latitude":10, "longitude":120.1}
+    ]))
+    .execute(&db)
+    .await?;
+
+    let client = Client::new();
+    let site_url = format!("{base_url}/api/tracking/client-sites/{site_id}");
+    let combined_url = format!("{site_url}/with-geofence");
+    let payload = |address: &str, radius: f64| {
+        json!({
+            "name": "Fixture site", "address": address, "latitude": 10, "longitude": 120,
+            "geofenceRadiusKm": radius,
+        })
+    };
+    let save = |token: &str, address: &str, radius| {
+        client
+            .put(&combined_url)
+            .bearer_auth(token)
+            .json(&payload(address, radius))
+            .send()
+    };
+    assert_eq!(
+        save(&guard, "Denied address", 0.1).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        save(&supervisor, "Rejected address", -1.0).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let settings = || {
+        sqlx::query_as::<_, (String, Option<f64>)>(
+            "SELECT s.address, z.radius_km FROM client_sites s
+         LEFT JOIN site_geofences z ON z.client_site_id = s.id AND z.zone_type = 'radius'
+         WHERE s.id = $1",
+        )
+        .bind(&site_id)
+        .fetch_all(&db)
+    };
+    assert_eq!(
+        settings().await?,
+        vec![("Original address".to_string(), None)]
+    );
+
+    let (first, second) = tokio::try_join!(
+        save(&supervisor, "First address", 0.1),
+        save(&supervisor, "Second address", 0.5),
+    )?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let rows = settings().await?;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0] == ("First address".to_string(), Some(0.1))
+            || rows[0] == ("Second address".to_string(), Some(0.5))
+    );
+    assert_eq!(
+        client.put(&site_url).bearer_auth(&supervisor).json(&json!({
+            "name": "Fixture site", "address": "Site-only update", "latitude": 10, "longitude": 120,
+        })).send().await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        settings().await?,
+        vec![("Site-only update".to_string(), rows[0].1)]
+    );
+    let polygon: (String, bool) =
+        sqlx::query_as("SELECT zone_type, is_active FROM site_geofences WHERE id = $1")
+            .bind(&polygon_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(polygon, ("polygon".to_string(), false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn firearm_maintenance_serializes_scheduling_and_completion(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !integration_enabled() {
+        return Ok(());
+    }
+    let (base_url, db) = connect_fixture().await?;
+    let supervisor_id = create_fixture_user(&db, "supervisor", "fixture-only").await?;
+    let admin_id = create_fixture_user(&db, "admin", "fixture-only").await?;
+    let supervisor = build_token("supervisor", &supervisor_id);
+    let admin = build_token("admin", &admin_id);
+    let asset_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO firearms (id, name, serial_number, model, caliber)
+         VALUES ($1, 'Integration inventory fixture', $1, 'Fixture', 'Fixture')",
+    )
+    .bind(&asset_id)
+    .execute(&db)
+    .await?;
+    let client = Client::new();
+    let schedule_url = format!("{base_url}/api/firearm-maintenance/schedule");
+    let schedule_body = json!({
+        "firearmId": asset_id,
+        "maintenanceType": "Fixture inspection",
+        "description": "Fixture service",
+        "scheduledDate": Utc::now() + Duration::days(1),
+    });
+    let schedule = |token: &str| {
+        client
+            .post(&schedule_url)
+            .bearer_auth(token)
+            .json(&schedule_body)
+            .send()
+    };
+    let (first, second) = tokio::try_join!(schedule(&supervisor), schedule(&admin))?;
+    let (created, rejected) = if first.status() == StatusCode::CREATED {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let service = response_json(created).await;
+    let service_id = service["id"].as_str().ok_or("Missing maintenance ID")?;
+
+    let complete_url = format!("{base_url}/api/firearm-maintenance/{service_id}/complete");
+    let complete = |token: &str, notes: &str| {
+        client
+            .post(&complete_url)
+            .bearer_auth(token)
+            .json(&json!({ "notes": notes }))
+            .send()
+    };
+    let (first, second) = tokio::try_join!(
+        complete(&supervisor, "Supervisor receipt"),
+        complete(&admin, "Admin receipt"),
+    )?;
+    let (completed, rejected) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(completed.status(), StatusCode::OK);
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let receipt = response_json(completed).await;
+    let rows = sqlx::query_as::<_, (String, bool, Option<String>)>(
+        "SELECT status, completion_date IS NOT NULL, notes FROM firearm_maintenance WHERE firearm_id = $1",
+    )
+    .bind(&asset_id)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(
+        rows,
+        vec![(
+            "completed".to_string(),
+            true,
+            receipt["notes"].as_str().map(str::to_owned)
+        )]
+    );
+    assert!(rows[0].2.is_some());
+    let inventory_status: String = sqlx::query_scalar("SELECT status FROM firearms WHERE id = $1")
+        .bind(&asset_id)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(inventory_status, "available");
+    Ok(())
+}
+
+#[tokio::test]
 async fn mdr_batch_reads_enforce_roles_and_handle_missing_commit_timestamps(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !integration_enabled() {
@@ -3380,6 +3571,12 @@ async fn client_site_writes_rollback_if_the_success_audit_is_rejected(
             .json(&edit)
             .send()
             .await,
+        client
+            .put(format!("{site}/with-geofence"))
+            .bearer_auth(&token)
+            .json(&rejected_setup)
+            .send()
+            .await,
         client.delete(&site).bearer_auth(&token).send().await,
     ];
     sqlx::query("ALTER TABLE audit_logs DROP CONSTRAINT client_site_fixture_reject_success")
@@ -3400,12 +3597,12 @@ async fn client_site_writes_rollback_if_the_success_audit_is_rejected(
         .fetch_one(&db)
         .await?;
     assert_eq!(sites_added, 0);
-    let retained_zones: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM site_geofences WHERE created_by = $1")
+    let retained_zones: Vec<(String, f64)> =
+        sqlx::query_as("SELECT id, radius_km FROM site_geofences WHERE created_by = $1")
             .bind(&supervisor_id)
             .fetch_all(&db)
             .await?;
-    assert_eq!(retained_zones, [zone_id]);
+    assert_eq!(retained_zones, [(zone_id.to_string(), 0.5)]);
 
     assert_eq!(
         client

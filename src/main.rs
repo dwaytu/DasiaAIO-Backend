@@ -1671,6 +1671,17 @@ fn build_router(db: Arc<sqlx::PgPool>, cors_layer: tower_http::cors::CorsLayer) 
                 )),
         )
         .route(
+            "/api/tracking/client-sites/:id/with-geofence",
+            put(handlers::tracking::update_client_site_with_geofence)
+                .route_layer(axum_middleware::from_fn(
+                    middleware::authz::require_tracking_access,
+                ))
+                .route_layer(axum_middleware::from_fn_with_state(
+                    db.clone(),
+                    middleware::audit::audit_failed_write_requests,
+                )),
+        )
+        .route(
             "/api/tracking/geofences",
             get(handlers::tracking::get_geofence_zones).route_layer(axum_middleware::from_fn(
                 middleware::authz::require_tracking_access,

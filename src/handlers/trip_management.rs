@@ -247,7 +247,14 @@ pub(super) async fn record_trip_status(
     .ok_or_else(|| AppError::NotFound("Trip not found".to_string()))?;
 
     let updated = sqlx::query(
-        "UPDATE trips SET status = $1, updated_at = CURRENT_TIMESTAMP
+        "UPDATE trips
+         SET status = $1,
+             end_time = CASE
+                 WHEN $1 = 'completed' AND status <> 'completed'
+                     THEN COALESCE(end_time, CURRENT_TIMESTAMP)
+                 ELSE end_time
+             END,
+             updated_at = CURRENT_TIMESTAMP
          WHERE id = $2 AND ($3::TEXT IS NULL OR status IN ($1, $3))",
     )
     .bind(status)
@@ -390,6 +397,20 @@ mod tests {
         record_trip_status(&pool, "first", "completed", Some("in_progress"))
             .await
             .unwrap();
+        let first_return = || async {
+            sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                "SELECT end_time FROM trips WHERE id = 'first'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let returned_at = first_return().await;
+        assert!(returned_at.is_some());
+        record_trip_status(&pool, "first", "completed", Some("in_progress"))
+            .await
+            .unwrap();
+        assert_eq!(first_return().await, returned_at);
         assert!(matches!(
             record_trip_status(&pool, "first", "in_progress", Some("scheduled")).await,
             Err(AppError::Conflict(_))

@@ -29,6 +29,25 @@ pub async fn schedule_maintenance(
     let now = Utc::now();
     let mut tx = db.begin().await.map_err(maintenance_transaction_error)?;
 
+    let claimed = sqlx::query(
+        "UPDATE firearms SET status = 'maintenance', updated_at = NOW()
+         WHERE id = $1 AND LOWER(BTRIM(status)) = 'available'
+           AND NOT EXISTS (
+               SELECT 1 FROM firearm_maintenance
+               WHERE firearm_id = $1 AND LOWER(BTRIM(status)) IN ('pending', 'scheduled', 'in_progress')
+           )",
+    )
+    .bind(&payload.firearm_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(maintenance_transaction_error)?;
+    if claimed.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "This firearm is no longer available for scheduling. Check the maintenance records or choose another firearm."
+                .to_string(),
+        ));
+    }
+
     let rec = sqlx::query_as::<_, FirearmMaintenance>(
         r#"
         INSERT INTO firearm_maintenance
@@ -50,13 +69,6 @@ pub async fn schedule_maintenance(
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| AppError::DatabaseError(format!("Failed to schedule maintenance: {}", e)))?;
-
-    // Mark firearm as under maintenance
-    sqlx::query("UPDATE firearms SET status = 'maintenance', updated_at = NOW() WHERE id = $1")
-        .bind(&payload.firearm_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::DatabaseError(format!("Failed to update firearm: {}", e)))?;
 
     tx.commit().await.map_err(maintenance_transaction_error)?;
     Ok((StatusCode::CREATED, Json(rec)))
@@ -138,14 +150,16 @@ pub async fn complete_maintenance(
     let now = Utc::now();
     let mut tx = db.begin().await.map_err(maintenance_transaction_error)?;
 
-    // Get firearm_id so we can restore its status
-    let firearm_id: String =
-        sqlx::query_scalar("SELECT firearm_id FROM firearm_maintenance WHERE id = $1")
-            .bind(&maintenance_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
-            .ok_or_else(|| AppError::NotFound("Maintenance record not found".to_string()))?;
+    // Take the inventory lock before changing the job, as scheduling does.
+    let firearm_id: String = sqlx::query_scalar(
+        "SELECT f.id FROM firearms f JOIN firearm_maintenance m ON m.firearm_id = f.id
+         WHERE m.id = $1 FOR UPDATE OF f",
+    )
+    .bind(&maintenance_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::DatabaseError(format!("Database error: {}", e)))?
+    .ok_or_else(|| AppError::NotFound("Maintenance record not found".to_string()))?;
 
     let rec = sqlx::query_as::<_, FirearmMaintenance>(
         r#"
@@ -156,7 +170,7 @@ pub async fn complete_maintenance(
             cost = COALESCE($3, cost),
             notes = COALESCE($4, notes),
             updated_at = $1
-        WHERE id = $5
+        WHERE id = $5 AND LOWER(BTRIM(status)) IN ('pending', 'scheduled', 'in_progress')
         RETURNING *
         "#,
     )
@@ -165,12 +179,24 @@ pub async fn complete_maintenance(
     .bind(payload.cost.as_deref())
     .bind(payload.notes.as_deref())
     .bind(&maintenance_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::DatabaseError(format!("Failed to complete maintenance: {}", e)))?;
+    .map_err(|e| AppError::DatabaseError(format!("Failed to complete maintenance: {}", e)))?
+    .ok_or_else(|| {
+        AppError::Conflict(
+            "This maintenance record is already closed. Check the latest records.".to_string(),
+        )
+    })?;
 
-    // Restore firearm to available
-    sqlx::query("UPDATE firearms SET status = 'available', updated_at = NOW() WHERE id = $1")
+    // Legacy data may have multiple open jobs for the same firearm.
+    sqlx::query(
+        "UPDATE firearms SET status = 'available', updated_at = NOW()
+         WHERE id = $1 AND LOWER(BTRIM(status)) = 'maintenance'
+           AND NOT EXISTS (
+               SELECT 1 FROM firearm_maintenance
+               WHERE firearm_id = $1 AND LOWER(BTRIM(status)) IN ('pending', 'scheduled', 'in_progress')
+           )",
+    )
         .bind(&firearm_id)
         .execute(&mut *tx)
         .await
